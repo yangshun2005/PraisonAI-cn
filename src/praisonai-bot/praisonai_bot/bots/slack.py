@@ -1,0 +1,1789 @@
+"""
+Slack Bot implementation for PraisonAI.
+
+Provides a full Slack bot runtime with slash commands,
+event handling, and agent integration.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import re
+import time
+from typing import Any, Callable, Dict, List, Optional, TYPE_CHECKING, Tuple, Union
+
+if TYPE_CHECKING:
+    from praisonaiagents import Agent
+    from .delivery import ChannelRef
+
+from praisonai_bot.bots._protocol_mixin import ChatCommandMixin, MessageHookMixin
+from praisonaiagents.bots import (
+    BotConfig,
+    BotMessage,
+    BotUser,
+    BotChannel,
+    MessageType,
+    PlatformCapabilities,
+)
+
+# Slack message metadata carrying our client-side idempotency key so a
+# crash-recovered send can be reconciled (effectively-once) via was_delivered.
+_OUTBOUND_EVENT_TYPE = "praisonai_outbound"
+
+
+def _is_missing_metadata_scope(err: BaseException) -> bool:
+    """Whether a Slack send failed only because the metadata scope is absent.
+
+    Stamping ``metadata`` requires the ``metadata.message:write`` OAuth scope,
+    which is not granted to existing Slack apps by default. When it is missing
+    Slack raises ``missing_scope`` (or ``invalid_metadata`` / rejects the
+    ``metadata`` argument). Detecting this lets the caller retry without
+    metadata so delivery stays at-least-once instead of being lost.
+    """
+    text = str(getattr(err, "response", err)).lower() + " " + str(err).lower()
+    return any(
+        marker in text
+        for marker in ("missing_scope", "invalid_metadata", "metadata")
+    ) and any(
+        marker in text
+        for marker in ("scope", "invalid_metadata", "not authorized", "missing")
+    )
+
+from .media import split_media_from_output, is_audio_file
+from ._failure import failure_reply_text
+from ._group_policy import decide_group_admission, record_passive_group_message
+from praisonaiagents.bots.admission import MentionFacts
+from ._commands import (
+    format_status, 
+    format_help, 
+    handle_stop_command,
+    handle_model_command,
+    handle_usage_command,
+    handle_compress_command,
+    handle_queue_command,
+    handle_learn_command,
+    handle_undo_command,
+    handle_sessions_command,
+    handle_resume_command,
+    handle_reasoning_command,
+    handle_tasks_command,
+    get_last_user_message,
+    build_command_access_policy,
+)
+from ._session import BotSessionManager
+from ._streaming import (
+    StreamingConfig,
+    StreamingMode,
+    DraftStreamer,
+    build_streaming_config,
+)
+from ._debounce import InboundDebouncer, should_debounce_inbound
+from ._ack import AckReactor
+from ._unknown_user import BotContext, UnknownUserHandler, is_sender_allowed
+from ._pairing_ui import PairingUIBuilder, PairingCallbackHandler
+from ._outbound_resilience import OutboundResilienceMixin
+from ..gateway.pairing import PairingStore
+
+logger = logging.getLogger(__name__)
+
+# Bounds for best-effort channel enumeration (list_channels). Caps worst-case
+# pagination (50 pages x 200 = 10k channels) and prevents the sync refresh loop
+# from blocking indefinitely on an unresponsive Slack API.
+_MAX_LIST_CHANNELS_PAGES = 50
+_LIST_CHANNELS_TIMEOUT = 30.0
+
+
+def _slack_author_bot_id(event: Dict[str, Any]) -> str:
+    """The ``bot_id`` of a Slack event's author, including an edited bot message.
+
+    Slack delivers an edit to a bot's own message as ``message_changed`` with
+    the original message nested and no top-level ``bot_id``. Reading only the
+    top level would classify that edit as a human turn, which resets the
+    BotLoopGuard chain a cooldown is supposed to hold.
+    """
+    message = event.get("message")
+    if isinstance(message, dict):
+        nested = message.get("bot_id")
+        if nested:
+            return str(nested)
+    top = event.get("bot_id")
+    return str(top) if top else ""
+
+
+def _slack_message_key(event: Dict[str, Any]) -> Tuple[str, str]:
+    """Use the post timestamp shared across Slack event types and retries."""
+    return str(event.get("channel") or ""), str(event.get("ts") or event.get("event_ts") or "")
+
+
+def _slack_conversation_id(event: Dict[str, Any]) -> str:
+    channel = str(event.get("channel") or "")
+    thread = event.get("thread_ts")
+    return f"{channel}:{thread}" if channel and thread else channel
+
+
+class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
+    """Slack bot runtime for PraisonAI agents.
+    
+    Connects an agent to Slack, handling messages, slash commands,
+    and providing full bot functionality.
+    
+    Example:
+        from praisonai_bot.bots import SlackBot
+        from praisonaiagents import Agent
+        
+        agent = Agent(name="assistant")
+        bot = SlackBot(
+            token="xoxb-YOUR-BOT-TOKEN",
+            app_token="xapp-YOUR-APP-TOKEN",
+            agent=agent,
+        )
+        
+        @bot.on_command("help")
+        async def help_command(message):
+            await bot.send_message(message.channel.channel_id, "Help text...")
+        
+        await bot.start()
+    
+    Requires: pip install slack-bolt
+    """
+    
+    _outbound_platform = "slack"
+    _mention_template = "<@{}>"
+    
+    def __init__(
+        self,
+        token: str,
+        app_token: Optional[str] = None,
+        signing_secret: Optional[str] = None,
+        agent: Optional["Agent"] = None,
+        config: Optional[BotConfig] = None,
+        **kwargs,
+    ):
+        """Initialize the Slack bot.
+        
+        Args:
+            token: Slack bot token (xoxb-...)
+            app_token: Slack app token for Socket Mode (xapp-...)
+            signing_secret: Signing secret for webhook verification
+            agent: Optional agent to handle messages
+            config: Optional bot configuration
+            **kwargs: Additional arguments for forward compatibility
+        """
+        # B9: Store extra kwargs for forward compatibility
+        self._extra_kwargs = kwargs
+        self._token = token
+        self._app_token = app_token
+        self._signing_secret = signing_secret
+        self._agent = agent
+        self.config = config or BotConfig(token=token)
+        
+        # Initialize allow_silence from config
+        self._allow_silence = getattr(self.config, 'allow_silence', False)
+
+        # Initialize streaming config based on BotConfig (shared with Telegram /
+        # Discord so ``streaming.mode: draft|auto`` is honoured identically
+        # across channels that support in-place edits — Issue #5415).
+        self._streaming_config = build_streaming_config(self.config)
+
+        self._is_running = False
+        self._bot_user: Optional[BotUser] = None
+        self._app = None
+        self._client = None
+        
+        self._message_handlers: List[Callable] = []
+        self._command_handlers: Dict[str, Callable] = {}
+        self._started_at: Optional[float] = None
+
+        # Per-command authorization, shared with Telegram/Discord so privileged
+        # commands (e.g. /learn) can be restricted consistently across channels.
+        self._command_policy = build_command_access_policy(self.config)
+        
+        # Use helper to build session manager
+        from ._session import build_session_manager
+        self._session: BotSessionManager = build_session_manager(
+            self.config,
+            platform="slack"
+        )
+        self._debouncer: InboundDebouncer = InboundDebouncer(
+            debounce_ms=self.config.debounce_ms,
+        )
+        self._ack: AckReactor = AckReactor(
+            ack_emoji=self.config.ack_emoji,
+            done_emoji=self.config.done_emoji,
+            scope=getattr(self.config, "ack_scope", "group-mentions"),
+        )
+        
+        # Pairing system
+        self._pairing_store = PairingStore()
+        self._pairing_callback_handler = PairingCallbackHandler(self._pairing_store)
+        
+        # Create adapter-specific registry and register handlers
+        from praisonaiagents.bots import create_registry
+        self._interactive_registry = create_registry()
+        self._register_interactive_handlers()
+        self._bot_context: Optional[BotContext] = None
+        
+        # Audio capabilities
+        self._stt_enabled: bool = False
+    
+    def configure_streaming(self, config: StreamingConfig) -> None:
+        """Configure streaming reply mode.
+
+        Args:
+            config: Streaming configuration. Set mode=StreamingMode.OFF to disable.
+        """
+        self._streaming_config = config
+        logger.debug("SlackBot: streaming configured, mode=%s", config.mode)
+
+    def _reply_needs_thread(self, thread_id: str) -> bool:
+        """Whether a reply must be posted into a thread rather than the root.
+
+        The shared ``DraftStreamer`` posts/edits its placeholder at the channel
+        root (it only knows ``send_message(channel, text)``), so when a reply
+        belongs in a thread — the inbound message was itself in a thread, or
+        ``reply_in_thread`` is configured — streaming in place would strand the
+        answer in the main channel (Greptile #2 / #5417). In that case the
+        caller falls back to the existing threaded send path.
+        """
+        return bool(thread_id) or bool(getattr(self.config, "reply_in_thread", False))
+
+    async def _maybe_stream_reply(
+        self,
+        channel_id: str,
+        user_id: str,
+        text: str,
+        *,
+        thread_id: str = "",
+        message_id: str = "",
+    ) -> Optional[str]:
+        """Progressively stream a reply via DraftStreamer when configured.
+
+        Returns the final (hook-processed) response text when the streaming
+        path handled delivery, or ``None`` when streaming is disabled — or when
+        the reply must be threaded (the channel-agnostic streamer can only post
+        at the channel root) — so the caller falls back to its normal
+        single-message, thread-aware, media-aware send (Issue #5415).
+        """
+        streaming_enabled = (
+            self._streaming_config is not None
+            and self._streaming_config.mode != StreamingMode.OFF
+        )
+        if not streaming_enabled:
+            return None
+
+        # Defer to the standard send path when the reply must land in a thread:
+        # the shared streamer posts/edits at the channel root and would
+        # otherwise strand a threaded answer in the main channel (Greptile #2).
+        if self._reply_needs_thread(thread_id):
+            return None
+
+        streamer = DraftStreamer(
+            adapter=self,
+            channel_id=channel_id,
+            config=self._streaming_config,
+            platform="slack",
+        )
+        await streamer.start()
+        try:
+            response = await self._session.chat(
+                self._agent, user_id, text,
+                chat_id=channel_id,
+                thread_id=thread_id,
+                message_id=message_id,
+                account=getattr(self.config, "account", "default"),
+                stream_callback=streamer.on_event,
+            )
+            send_result = self.fire_message_sending(channel_id, str(response))
+            if send_result["cancel"]:
+                await streamer.abort()
+                return ""
+
+            # Extract any MEDIA: directives before finalizing so an audio
+            # reply is uploaded via Slack's file path instead of being edited
+            # into the placeholder as literal "MEDIA:/path" text (Greptile #4).
+            parsed = split_media_from_output(send_result["content"])
+            text_content = parsed["text"]
+            media_urls = parsed.get("media_urls", [])
+
+            await streamer.finalize(text_content if text_content else send_result["content"])
+
+            for media_path in media_urls:
+                if not os.path.exists(media_path):
+                    logger.warning(f"Media file not found: {media_path}")
+                    continue
+                if is_audio_file(media_path) and self._client:
+                    try:
+                        await self._client.files_upload_v2(
+                            channel=channel_id,
+                            file=media_path,
+                            title=os.path.basename(media_path),
+                        )
+                    except Exception as e:
+                        logger.error(f"Failed to upload audio to Slack: {e}")
+            return send_result["content"]
+        except Exception:
+            await streamer.abort()
+            raise
+
+    def enable_stt(self, enabled: bool = True) -> None:
+        """Enable STT for audio file transcription."""
+        self._stt_enabled = enabled
+
+    @staticmethod
+    def _is_audio_file(f: Dict[str, Any]) -> bool:
+        """Return True if a Slack file object looks like inbound audio.
+
+        Slack sometimes tags voice notes with a generic mimetype (e.g.
+        ``application/octet-stream``) while carrying a recognisable
+        ``filetype``, so both are checked. Shared by transcription selection
+        and the placeholder fallback so an audio-only message is never dropped
+        for want of an ``audio/`` mimetype (Issue #2721).
+        """
+        mimetype = (f.get("mimetype") or "").lower()
+        filetype = (f.get("filetype") or "").lower()
+        return mimetype.startswith("audio/") or filetype in (
+            "m4a", "mp3", "ogg", "wav", "opus", "webm", "mp4",
+        )
+
+    async def _transcribe_audio(self, event: Dict[str, Any]) -> Optional[str]:
+        """Transcribe an inbound Slack voice/audio file (Issue #2721).
+
+        Downloads the first audio file attached to the event via the bot token
+        (``url_private_download``), caches it through the shared SSRF-safe media
+        helper, and transcribes it with the shared STT tool. Returns the
+        transcript, or ``None`` when STT is disabled, no audio is present, or
+        transcription fails — callers fall back to a visible placeholder rather
+        than dropping the message.
+        """
+        if not self._stt_enabled:
+            return None
+
+        files = event.get("files") or []
+        audio_file = next((f for f in files if self._is_audio_file(f)), None)
+        if audio_file is None:
+            return None
+
+        url = audio_file.get("url_private_download") or audio_file.get("url_private")
+        if not url:
+            return None
+
+        try:
+            import aiohttp
+
+            from ._media import (
+                cache_inbound_media,
+                is_safe_url,
+                resolve_max_inbound_media_bytes,
+            )
+            from ._stt import resolve_stt_config, transcribe_media_path
+
+            max_bytes = resolve_max_inbound_media_bytes(self.config)
+            if not max_bytes or max_bytes <= 0:
+                return None
+
+            # SSRF guard (Issue #2721): a forged Slack event could point
+            # ``url_private_download`` at an internal address (e.g. cloud
+            # metadata). Vet the host before fetching, mirroring the guard the
+            # shared media cache applies to string-URL inputs.
+            if not is_safe_url(url):
+                logger.warning("Refusing to fetch unsafe Slack audio URL")
+                return None
+
+            token = getattr(self.config, "token", "") or ""
+            headers = {"Authorization": f"Bearer {token}"} if token else {}
+            timeout = aiohttp.ClientTimeout(total=30)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.get(url, headers=headers) as resp:
+                    if resp.status != 200:
+                        logger.warning("Slack audio download failed: HTTP %s", resp.status)
+                        return None
+                    data = await resp.content.read(max_bytes + 1)
+            if len(data) > max_bytes:
+                logger.warning("Inbound Slack audio exceeds %s bytes; skipping", max_bytes)
+                return None
+
+            path = cache_inbound_media(
+                data,
+                kind="audio",
+                max_bytes=max_bytes,
+                filename=audio_file.get("name"),
+            )
+            try:
+                stt_cfg = resolve_stt_config(self.config)
+                text = await asyncio.to_thread(
+                    transcribe_media_path,
+                    path,
+                    language=stt_cfg.language,
+                    model=stt_cfg.model,
+                )
+                if text and stt_cfg.echo_transcripts:
+                    return f"[Voice message]: {text}"
+                return text
+            finally:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+        except Exception as e:
+            logger.error("Slack audio transcription error: %s", e)
+            return None
+    
+    @property
+    def is_running(self) -> bool:
+        return self._is_running
+    
+    @property
+    def platform(self) -> str:
+        return "slack"
+    
+    @property
+    def bot_user(self) -> Optional[BotUser]:
+        return self._bot_user
+    
+    @property
+    def capabilities(self) -> Dict[str, Any]:
+        """Slack capabilities - supports edit and reactions, no typing."""
+        return {
+            "live_edit": True,
+            "reactions": True,
+            "typing": False,  # Slack doesn't support typing indicators via API
+            "text_limit": 40000,  # Slack has a 40KB limit
+            "edit_rate_limit": 1.0,
+            "reaction_rate_limit": 0.5,
+        }
+
+    @property
+    def platform_capabilities(self) -> PlatformCapabilities:
+        """Return Slack platform capabilities."""
+        return self.default_capabilities()
+
+    @classmethod
+    def default_capabilities(cls) -> PlatformCapabilities:
+        """Default Slack platform capabilities.
+
+        Slack can confirm whether a recently-sent message landed by reading
+        back recent channel history and matching the client-side idempotency
+        key carried in the message ``metadata`` (see :meth:`was_delivered`), so
+        it opts into effectively-once delivery via ``reconciles_unknown_send``.
+        """
+        return PlatformCapabilities(
+            max_message_length=40000,
+            supports_edit=True,
+            supports_delete=True,  # Slack supports chat.delete of bot messages
+            markdown_dialect="slack",
+            reconciles_unknown_send=True,
+        )
+
+    async def start(self) -> None:
+        """Start the Slack bot."""
+        if self._is_running:
+            logger.warning("Bot already running")
+            return
+        
+        try:
+            from slack_bolt.async_app import AsyncApp
+            from slack_bolt.adapter.socket_mode.async_handler import AsyncSocketModeHandler
+            from slack_sdk.web.async_client import AsyncWebClient
+        except ImportError:
+            raise ImportError(
+                "SlackBot requires slack-bolt. "
+                "Install with: pip install slack-bolt"
+            )
+        
+        self._app = AsyncApp(
+            token=self._token,
+            signing_secret=self._signing_secret,
+        )
+        self._client = AsyncWebClient(token=self._token)
+        self._started_at = time.time()
+        
+        auth_response = await self._client.auth_test()
+        self._bot_user = BotUser(
+            user_id=auth_response["user_id"],
+            username=auth_response["user"],
+            display_name=auth_response.get("bot_id", auth_response["user"]),
+            is_bot=True,
+        )
+        # Slack tags our own outbound posts with this ``bot_id`` when they echo
+        # back through the events API. Inbound events surface the sender via
+        # ``bot_id`` (not ``user_id``), so the self-message drop in
+        # ``_bot_sender_allowed`` must compare against this, not ``user_id``
+        # (#5062) — otherwise ``allow_bots: true`` would let the agent answer
+        # its own messages until the loop budget is exhausted.
+        self._self_bot_id = str(auth_response.get("bot_id") or "")
+        
+        # Initialize bot context for pairing system
+        self._bot_context = BotContext(
+            config=self.config,
+            pairing_store=self._pairing_store,
+            adapter=self
+        )
+        
+        @self._app.event("message")
+        async def handle_message(event, say):
+            _subtype = event.get("subtype")
+            if _subtype == "message_deleted":
+                # A deletion is not a turn: it must neither count as a hop nor
+                # reset the chain (the deleted author lives in previous_message,
+                # which the top-level lookup cannot read).
+                return
+            bot_author = _slack_author_bot_id(event)
+            if bot_author:
+                # Bot-authored: drop unless the channel opts in (#5062). When it
+                # does, the BotLoopGuard breaks a runaway A<->B reply loop. An
+                # edit of a bot message is recognised as bot-authored so it
+                # cannot reset the chain, but it is not a new turn: counting it
+                # would let one streamed answer exhaust the hop budget.
+                if _subtype == "message_changed":
+                    return
+                if not self._slack_bot_turn_allowed(event):
+                    return
+            
+            bot_message = self._convert_event_to_message(event)
+
+            # Issue #2721: transcribe an inbound voice/audio note so the turn
+            # reaches the agent by voice. On disable/failure, fall back to a
+            # visible placeholder instead of dropping an audio-only message.
+            if not (bot_message.content or "").strip() and (event.get("files") or []):
+                transcript = await self._transcribe_audio(event)
+                if transcript:
+                    bot_message.content = transcript
+                elif any(
+                    self._is_audio_file(f)
+                    for f in (event.get("files") or [])
+                ):
+                    from ._stt import DEFAULT_VOICE_PLACEHOLDER
+                    bot_message.content = DEFAULT_VOICE_PLACEHOLDER
+
+            # Add channel type for pairing system
+            bot_message._channel_type = "slack"
+            
+            decision = self.fire_message_received(bot_message)
+            if decision.get("drop"):
+                logger.debug("Message dropped by MESSAGE_RECEIVED hook")
+                return
+            
+            # Check if channel is allowed
+            if not self.config.is_channel_allowed(bot_message.channel.channel_id if bot_message.channel else ""):
+                return
+            
+            # Handle unknown users with pairing system
+            user_id = bot_message.sender.user_id if bot_message.sender else ""
+            is_explicitly_allowed = self.config.is_explicitly_allowed(user_id)
+            if not is_explicitly_allowed:
+                user_allowed = await UnknownUserHandler.handle(bot_message, self._bot_context)
+                if not user_allowed:
+                    return
+
+            if _subtype != "message_changed" and event.get("user") and not bot_author:
+                self._slack_note_human_once(event)
+            
+            # Use the (possibly redacted) content from the inbound gate rather
+            # than the raw Slack event so a MESSAGE_RECEIVED hook that rewrites
+            # content (e.g. PII redaction) actually reaches command parsing and
+            # agent dispatch.
+            text = (decision.get("content") or bot_message.content or "").strip()
+            # Per-command authorization: privileged commands (e.g. /learn) can be
+            # restricted to admins independent of the channel/pairing allow gate,
+            # consistent with Telegram and Discord.
+            if text.startswith("/"):
+                command_name = text[1:].split(maxsplit=1)[0].lower() if len(text) > 1 else ""
+                cmd_user_id = event.get("user", "unknown")
+                if command_name and not self._command_policy.can_run(cmd_user_id, command_name):
+                    await say(
+                        text=f"⛔ You are not permitted to run /{command_name}",
+                        thread_ts=event.get("ts"),
+                    )
+                    return
+            if text == "/status":
+                await say(text=self._format_status(), thread_ts=event.get("ts"))
+                return
+            elif text == "/new":
+                user_id = event.get("user", "unknown")
+                # Pass the chat route so a /new in a channel/group clears the
+                # shared per_chat session (Issue #2376); a no-op for per_user.
+                self._session.reset(
+                    user_id,
+                    account=getattr(self.config, "account", "default"),
+                    chat_id=str(event.get("channel", "")),
+                    thread_id=event.get("thread_ts", "") or "",
+                )
+                await say(text="Session reset. Starting fresh conversation.", thread_ts=event.get("ts"))
+                return
+            elif text == "/help":
+                await say(text=self._format_help(), thread_ts=event.get("ts"))
+                return
+            elif text == "/stop":
+                user_id = event.get("user", "unknown")
+                response = handle_stop_command(self._session, user_id)
+                await say(text=response, thread_ts=event.get("ts"))
+                return
+            elif text.split(maxsplit=1)[:1] == ["/model"]:
+                user_id = event.get("user", "unknown")
+                parts = text.split(maxsplit=1)
+                model_name = parts[1] if len(parts) > 1 else None
+                response = handle_model_command(self._session, user_id, model_name, self._agent)
+                await say(text=response, thread_ts=event.get("ts"))
+                return
+            elif text == "/usage":
+                user_id = event.get("user", "unknown")
+                response = handle_usage_command(self._session, user_id, self._agent)
+                await say(text=response, thread_ts=event.get("ts"))
+                return
+            elif text == "/compress":
+                user_id = event.get("user", "unknown")
+                response = handle_compress_command(self._session, user_id, self._agent)
+                await say(text=response, thread_ts=event.get("ts"))
+                return
+            elif text.split(maxsplit=1)[:1] == ["/queue"]:
+                user_id = event.get("user", "unknown")
+                parts = text.split(maxsplit=1)
+                message_text = parts[1] if len(parts) > 1 else None
+                response = handle_queue_command(self._session, user_id, message_text)
+                await say(text=response, thread_ts=event.get("ts"))
+                return
+            elif text.split(maxsplit=1)[:1] == ["/learn"]:
+                parts = text.split(maxsplit=1)
+                request = parts[1] if len(parts) > 1 else None
+                response = handle_learn_command(self._agent, request)
+                await say(text=response, thread_ts=event.get("ts"))
+                return
+            elif text == "/undo":
+                response = handle_undo_command(self._agent)
+                await say(text=response, thread_ts=event.get("ts"))
+                return
+            elif text == "/sessions":
+                user_id = event.get("user", "unknown")
+                response = handle_sessions_command(self._session, user_id)
+                await say(text=response, thread_ts=event.get("ts"))
+                return
+            elif text.split(maxsplit=1)[:1] == ["/resume"]:
+                user_id = event.get("user", "unknown")
+                parts = text.split(maxsplit=1)
+                session_id = parts[1] if len(parts) > 1 else None
+                response = handle_resume_command(self._session, user_id, session_id)
+                await say(text=response, thread_ts=event.get("ts"))
+                return
+            elif text == "/retry":
+                user_id = event.get("user", "unknown")
+                last_user_msg = get_last_user_message(self._session, user_id)
+                if not last_user_msg:
+                    await say(
+                        text="ℹ️ Nothing to retry — no previous message found.",
+                        thread_ts=event.get("ts"),
+                    )
+                    return
+                await say(text="🔁 Retrying your last message…", thread_ts=event.get("ts"))
+                try:
+                    response = await self._session.chat(
+                        self._agent, user_id, last_user_msg,
+                        chat_id=str(event.get("channel", "")),
+                        thread_id=event.get("thread_ts", "") or "",
+                        message_id=event.get("ts", ""),
+                        account=getattr(self.config, "account", "default"),
+                    )
+                    await say(text=response, thread_ts=event.get("ts"))
+                except Exception as e:  # noqa: BLE001 - surface a friendly message
+                    logger.warning("retry failed: %s", e)
+                    await say(text=failure_reply_text(e), thread_ts=event.get("ts"))
+                return
+            elif text == "/reasoning":
+                user_id = event.get("user", "unknown")
+                response = handle_reasoning_command(self._session, user_id, self._agent)
+                await say(text=response, thread_ts=event.get("ts"))
+                return
+            elif text.split(maxsplit=1)[:1] == ["/tasks"]:
+                user_id = event.get("user", "unknown")
+                parts = text.split(maxsplit=1)
+                args = parts[1] if len(parts) > 1 else None
+                response = handle_tasks_command(user_id, args)
+                await say(text=response, thread_ts=event.get("ts"))
+                return
+            
+            for handler in self._message_handlers:
+                try:
+                    if asyncio.iscoroutinefunction(handler):
+                        await handler(bot_message)
+                    else:
+                        handler(bot_message)
+                except Exception as e:
+                    logger.error(f"Message handler error: {e}")
+            
+            # Dispatch the (possibly redacted) content from the inbound gate so
+            # a MESSAGE_RECEIVED hook rewrite reaches the agent, not the raw text.
+            text = decision.get("content") or bot_message.content or ""
+            channel_type = event.get("channel_type", "")
+            bot_tag = f"<@{self._bot_user.user_id}>" if self._bot_user else ""
+            explicit = bool(bot_tag) and bot_tag in text
+            if explicit:
+                text = text.replace(bot_tag, "").strip()
+
+            # Issue #5962: shared group_policy decision (same as Telegram). A
+            # thread reply under a bot-authored parent is a reply to the bot.
+            admission = decide_group_admission(
+                self.config,
+                chat_type="dm" if channel_type == "im" else "group",
+                mention=MentionFacts(
+                    explicit=explicit,
+                    reply_to_bot=bool(
+                        self._bot_user
+                        and event.get("thread_ts")
+                        and event.get("thread_ts") != event.get("ts")
+                        and event.get("parent_user_id") == self._bot_user.user_id
+                    ),
+                ),
+                # Slack message events are always converted as TEXT, so detect
+                # an (unhandled) slash command from the text itself.
+                is_command=text.lstrip().startswith("/"),
+            )
+            should_respond = admission.admit
+            if admission.observe:
+                record_passive_group_message(self, bot_message)
+
+            if should_respond and self._agent:
+                channel_id = event.get("channel", "")
+                msg_ts = event.get("ts", "")
+                
+                # Ack reaction - show processing indicator
+                # (scope-gated: quiet on ambient channel chatter). A reply
+                # inside a thread (thread_ts present) counts as engaging the
+                # bot even without a fresh @mention, so a follow-up in an
+                # ongoing thread is acked under group-mentions instead of being
+                # misclassified as ambient (Greptile #4293).
+                _in_thread = bool(event.get("thread_ts"))
+                _is_mention = channel_type == "im" or _in_thread or (
+                    bool(self._bot_user)
+                    and f"<@{self._bot_user.user_id}>"
+                    in (event.get("text", "") or "")
+                )
+                ack_ctx = None
+                if (
+                    self._ack.enabled
+                    and self._client
+                    and self._ack.should_ack(
+                        is_direct=channel_type == "im",
+                        is_mention=_is_mention,
+                        is_ambient=channel_type != "im" and not _is_mention,
+                    )
+                ):
+                    async def _slack_react(emoji, **kw):
+                        try:
+                            # Slack uses emoji names without colons
+                            emoji_name = emoji.strip(":")
+                            await self._client.reactions_add(
+                                channel=channel_id,
+                                timestamp=msg_ts,
+                                name=emoji_name,
+                            )
+                        except Exception:
+                            pass  # Reactions may fail silently
+                    async def _slack_unreact(emoji, **kw):
+                        try:
+                            emoji_name = emoji.strip(":")
+                            await self._client.reactions_remove(
+                                channel=channel_id,
+                                timestamp=msg_ts,
+                                name=emoji_name,
+                            )
+                        except Exception:
+                            pass
+                    ack_ctx = await self._ack.ack(react_fn=_slack_react)
+                
+                try:
+                    user_id = event.get("user", "unknown")
+                    logger.info(f"Message received: {text[:100]}...")
+                    if channel_id and should_debounce_inbound(
+                        text, has_media=bool(event.get("files"))
+                    ):
+                        key = (user_id, channel_id, event.get("thread_ts"))
+                        batch = await self._debouncer.debounce(key, text)
+                        if batch is None:
+                            # Superseded by a later message in the same
+                            # burst: that caller's single turn already
+                            # carries this text. Clear this message's
+                            # processing indicator — it never gets its
+                            # own completion.
+                            if ack_ctx:
+                                await self._ack.clear(
+                                    ack_ctx, unreact_fn=_slack_unreact
+                                )
+                            return
+                        text = batch.final
+
+                    # Streaming path: progressively edit a placeholder in place
+                    # using the shared DraftStreamer, mirroring Telegram/Discord
+                    # (Issue #5415). Returns None when streaming is disabled.
+                    streamed = await self._maybe_stream_reply(
+                        str(channel_id) if channel_id else "",
+                        user_id, text,
+                        thread_id=event.get("thread_ts", "") or "",
+                        message_id=event.get("ts", ""),
+                    )
+                    if streamed is not None:
+                        if streamed:
+                            self.fire_message_sent(channel_id, streamed)
+                            if ack_ctx and self._client:
+                                await self._ack.done(
+                                    ack_ctx, react_fn=_slack_react,
+                                    unreact_fn=_slack_unreact,
+                                )
+                        return
+
+                    response = await self._session.chat(
+                        self._agent, user_id, text,
+                        chat_id=str(channel_id) if channel_id else "",
+                        thread_id=event.get("thread_ts", "") or "",
+                        message_id=event.get("ts", ""),
+                        account=getattr(self.config, "account", "default"),
+                    )
+                    logger.info(f"Response sent: {response[:100]}...")
+                    
+                    send_result = self.fire_message_sending(channel_id, str(response))
+                    if send_result["cancel"]:
+                        return
+                    response = send_result["content"]
+                    
+                    # Determine if we should reply in thread
+                    thread_ts = None
+                    if self.config.reply_in_thread:
+                        thread_ts = event.get("thread_ts") or event.get("ts")
+                    elif self.config.thread_threshold > 0 and len(response) > self.config.thread_threshold:
+                        # Auto-thread long responses
+                        thread_ts = event.get("thread_ts") or event.get("ts")
+                    
+                    await self._send_response_with_media(
+                        channel_id, say, response, thread_ts=thread_ts
+                    )
+                    self.fire_message_sent(channel_id, response)
+                    
+                    # Done reaction - show completion
+                    if ack_ctx and self._client:
+                        await self._ack.done(ack_ctx, react_fn=_slack_react, unreact_fn=_slack_unreact)
+                except Exception as e:
+                    logger.error(f"Agent error: {e}")
+                    if not bot_author:
+                        await say(text=failure_reply_text(e), thread_ts=event.get("ts"))
+        
+        @self._app.event("app_mention")
+        async def handle_mention(event, say):
+            bot_author = _slack_author_bot_id(event)
+            if bot_author:
+                # Bot-authored @mention: drop unless the channel opts in (#5062).
+                if not self._slack_bot_turn_allowed(event):
+                    return
+            bot_message = self._convert_event_to_message(event)
+            bot_message._channel_type = "slack"
+
+            decision = self.fire_message_received(bot_message)
+            if decision.get("drop"):
+                logger.debug("@mention dropped by MESSAGE_RECEIVED hook")
+                return
+
+            if not self.config.is_channel_allowed(
+                bot_message.channel.channel_id if bot_message.channel else ""
+            ):
+                return
+
+            user_id = bot_message.sender.user_id if bot_message.sender else ""
+            is_explicitly_allowed = self.config.is_explicitly_allowed(user_id)
+            if not is_explicitly_allowed:
+                user_allowed = await UnknownUserHandler.handle(bot_message, self._bot_context)
+                if not user_allowed:
+                    return
+
+            if event.get("user") and not bot_author:
+                self._slack_note_human_once(event)
+
+            # Gateway routing (shell opt-in, per-route agents) runs via on_message
+            # handlers — mirror the regular message path so @mentions are not stuck
+            # on a stale default agent missing execute_command.
+            for handler in self._message_handlers:
+                try:
+                    if asyncio.iscoroutinefunction(handler):
+                        await handler(bot_message)
+                    else:
+                        handler(bot_message)
+                except Exception as e:
+                    logger.error(f"Message handler error: {e}")
+
+            # fire_message_received always returns the (possibly hook-rewritten)
+            # inbound content, seeded from the converted message. Use it
+            # verbatim so a hook that intentionally redacts to empty is honoured
+            # instead of silently restoring the raw Slack event text.
+            text = (decision.get("content") or "").strip()
+            if self._bot_user:
+                text = text.replace(f"<@{self._bot_user.user_id}>", "").strip()
+
+            # Issue #5962: an @mention still honours group_policy (e.g.
+            # ``command_only`` must not run the agent for a plain mention).
+            admission = decide_group_admission(
+                self.config,
+                chat_type="dm" if event.get("channel_type") == "im" else "group",
+                mention=MentionFacts(explicit=True),
+                is_command=text.startswith("/"),
+            )
+            if not admission.admit:
+                logger.debug(f"@mention not run: {admission.reason_code}")
+                return
+
+            if self._agent:
+                try:
+                    user_id = event.get("user", "unknown")
+                    logger.info(f"@mention received: {text[:100]}...")
+
+                    # Streaming path: progressively edit a placeholder in place
+                    # using the shared DraftStreamer (Issue #5415). Returns None
+                    # when streaming is disabled so the plain path runs.
+                    streamed = await self._maybe_stream_reply(
+                        str(event.get("channel", "")),
+                        user_id, text,
+                        thread_id=event.get("thread_ts", "") or "",
+                        message_id=event.get("ts", ""),
+                    )
+                    if streamed is not None:
+                        if streamed:
+                            self.fire_message_sent(event.get("channel", ""), streamed)
+                        return
+
+                    response = await self._session.chat(
+                        self._agent, user_id, text,
+                        chat_id=str(event.get("channel", "")),
+                        thread_id=event.get("thread_ts", "") or "",
+                        message_id=event.get("ts", ""),
+                        account=getattr(self.config, "account", "default"),
+                    )
+                    logger.info(f"Response sent: {response[:100]}...")
+                    
+                    # Check for silence
+                    send_result = self.fire_message_sending(event.get("channel", ""), str(response))
+                    if send_result.get("cancel"):
+                        return
+                    response = send_result.get("content", response)
+                    
+                    # Determine if we should reply in thread
+                    thread_ts = None
+                    if self.config.reply_in_thread:
+                        thread_ts = event.get("thread_ts") or event.get("ts")
+                    elif self.config.thread_threshold > 0 and len(response) > self.config.thread_threshold:
+                        # Auto-thread long responses
+                        thread_ts = event.get("thread_ts") or event.get("ts")
+                    
+                    await self._send_response_with_media(
+                        event.get("channel"), say, response, thread_ts=thread_ts
+                    )
+                except Exception as e:
+                    logger.error(f"Agent error: {e}")
+                    if not bot_author:
+                        await say(text=failure_reply_text(e), thread_ts=event.get("ts"))
+        
+        for command, handler in self._command_handlers.items():
+            @self._app.command(f"/{command}")
+            async def handle_command(ack, command_data, respond, cmd=command, hdlr=handler):
+                await ack()
+                if not is_sender_allowed(
+                    self, command_data.get("user_id"), command_data.get("channel_id")
+                ):
+                    await respond("⛔ You are not permitted to use this bot")
+                    return
+                # Per-command authorization for registered slash commands, mirroring
+                # the message-event gate so privileged commands can't bypass policy.
+                if not self._command_policy.can_run(
+                    command_data.get("user_id", ""), cmd
+                ):
+                    await respond(f"⛔ You are not permitted to run /{cmd}")
+                    return
+                bot_message = BotMessage(
+                    message_id=command_data.get("trigger_id", ""),
+                    content=command_data.get("text", ""),
+                    message_type=MessageType.COMMAND,
+                    sender=BotUser(
+                        user_id=command_data.get("user_id", ""),
+                        username=command_data.get("user_name", ""),
+                    ),
+                    channel=BotChannel(
+                        channel_id=command_data.get("channel_id", ""),
+                        name=command_data.get("channel_name", ""),
+                    ),
+                )
+                try:
+                    if asyncio.iscoroutinefunction(hdlr):
+                        await hdlr(bot_message)
+                    else:
+                        hdlr(bot_message)
+                except Exception as e:
+                    logger.error(f"Command handler error: {e}")
+                    await respond(f"Error: {str(e)}")
+        
+        # Add generic block action handler for all interactive buttons
+        @self._app.action(re.compile(".*"))
+        async def handle_block_actions(ack, body, action):
+            await ack()
+            
+            # Extract callback data from button value
+            callback_data = action.get("value", action.get("action_id", ""))
+            if not callback_data:
+                return
+            channel_id = (body.get("channel") or {}).get("id", "")
+            if not is_sender_allowed(self, (body.get("user") or {}).get("id"), channel_id):
+                return
+            
+            # Create interactive context
+            from praisonaiagents.bots import InteractiveContext
+            ctx = InteractiveContext(
+                callback_data=callback_data,
+                user_id=body["user"]["id"],
+                message_id=body["message"]["ts"] if "message" in body else None,
+                chat_id=body["channel"]["id"] if "channel" in body else None,
+                bot_adapter=self,
+                platform_data={
+                    "body": body,
+                    "action": action,
+                }
+            )
+            
+            # Try to dispatch through the interactive registry
+            handled = await self._interactive_registry.dispatch(ctx)
+            
+            if not handled:
+                # Fallback: handle legacy pairing callbacks
+                if callback_data.startswith("pair:"):
+                    result = await self._pairing_callback_handler.handle_approval_callback(
+                        callback_data=callback_data,
+                        owner_user_id=body["user"]["id"],
+                        bot_adapter=self
+                    )
+                    
+                    # Update the message
+                    blocks = body["message"]["blocks"]
+                    # Remove the action block
+                    blocks = [block for block in blocks if block["type"] != "actions"]
+                    # Add result message
+                    blocks.append({
+                        "type": "section",
+                        "text": {
+                            "type": "mrkdwn", 
+                            "text": result.message
+                        }
+                    })
+                    
+                    try:
+                        await self._client.chat_update(
+                            channel=body["channel"]["id"],
+                            ts=body["message"]["ts"],
+                            blocks=blocks,
+                            text=body["message"]["text"]
+                        )
+                    except Exception as e:
+                        logger.error(f"Failed to update message: {e}")
+                else:
+                    logger.debug(f"Unhandled callback: {callback_data}")
+        
+        self._is_running = True
+        logger.info(f"Slack bot started: {self._bot_user.username}")
+        
+        if self._app_token:
+            handler = AsyncSocketModeHandler(self._app, self._app_token)
+            await handler.start_async()
+        else:
+            logger.warning("No app_token provided, bot will not receive events via Socket Mode")
+    
+    async def stop(self) -> None:
+        """Stop the Slack bot."""
+        if not self._is_running:
+            return
+        
+        self._is_running = False
+        self._debouncer.cancel_all()
+        logger.info("Slack bot stopped")
+    
+    def set_agent(self, agent: "Agent") -> None:
+        """Set the agent that handles messages."""
+        self._agent = agent
+    
+    def get_agent(self) -> Optional["Agent"]:
+        """Get the current agent."""
+        return self._agent
+    
+    async def send_message(
+        self,
+        channel_id: str,
+        content: Union[str, Dict[str, Any]],
+        reply_to: Optional[str] = None,
+        thread_id: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
+    ) -> BotMessage:
+        """Send a message to a channel.
+
+        When ``idempotency_key`` is supplied (e.g. by the durable outbox on a
+        crash-recovered re-send), it is stamped into the Slack message
+        ``metadata`` so a later :meth:`was_delivered` can confirm the send
+        landed and avoid a duplicate (effectively-once delivery).
+        """
+        if not self._client:
+            raise RuntimeError("Bot not started")
+        
+        text = content if isinstance(content, str) else str(content)
+        
+        kwargs = {"channel": channel_id, "text": text}
+        if thread_id:
+            kwargs["thread_ts"] = thread_id
+        if idempotency_key:
+            kwargs["metadata"] = {
+                "event_type": _OUTBOUND_EVENT_TYPE,
+                "event_payload": {"idempotency_key": str(idempotency_key)},
+            }
+        
+        # Durable delivery: retry transient failures with backoff and park the
+        # reply in the outbound DLQ on permanent failure instead of dropping it.
+        send_kwargs = dict(kwargs)
+
+        async def _post() -> Any:
+            try:
+                return await self._client.chat_postMessage(**send_kwargs)
+            except Exception as e:  # noqa: BLE001
+                # Stamping metadata needs the ``metadata.message:write`` OAuth
+                # scope, which is not standard on existing Slack apps. If it is
+                # missing, retry WITHOUT metadata so delivery degrades to
+                # at-least-once instead of being lost as a permanent failure.
+                if "metadata" in send_kwargs and _is_missing_metadata_scope(e):
+                    logger.warning(
+                        "Slack metadata scope missing; sending without "
+                        "idempotency metadata (at-least-once fallback)"
+                    )
+                    send_kwargs.pop("metadata", None)
+                    return await self._client.chat_postMessage(**send_kwargs)
+                raise
+
+        response = await self.deliver_outbound(
+            _post,
+            channel_id=channel_id,
+            reply_text=text,
+            thread_id=thread_id,
+            reply_to=reply_to,
+        )
+        
+        return BotMessage(
+            message_id=response["ts"],
+            content=text,
+            message_type=MessageType.TEXT,
+            channel=BotChannel(channel_id=channel_id),
+        )
+
+    async def was_delivered(
+        self,
+        target: str,
+        idempotency_key: str,
+        thread_id: Optional[str] = None,
+    ) -> bool:
+        """Confirm whether a prior send for ``idempotency_key`` already landed.
+
+        Enables effectively-once delivery: after a crash between the Slack API
+        call and the durable ack, the outbox asks this before re-sending. We
+        read back recent messages and match the client-side idempotency key
+        carried in each message's ``metadata.event_payload`` — so a confirmed
+        send is marked ``sent`` instead of producing a duplicate.
+
+        For a threaded send we query ``conversations.replies`` (thread replies
+        are *not* returned by ``conversations.history``); otherwise we scan
+        recent channel history.
+
+        Returns ``False`` (fall back to at-least-once re-send) when the lookup
+        is unavailable or the key is not found.
+        """
+        if not self._client or not idempotency_key:
+            return False
+
+        # ``target`` is the outbox target ("slack:<channel>"); strip the prefix.
+        channel_id = target.split(":", 1)[1] if ":" in target else target
+        try:
+            if thread_id:
+                response = await self._client.conversations_replies(
+                    channel=channel_id,
+                    ts=thread_id,
+                    limit=200,
+                    include_all_metadata=True,
+                )
+            else:
+                response = await self._client.conversations_history(
+                    channel=channel_id,
+                    limit=100,
+                    include_all_metadata=True,
+                )
+        except Exception as e:  # noqa: BLE001 — best-effort; never crash drain
+            logger.debug("was_delivered lookup failed: %s", e)
+            return False
+
+        for message in response.get("messages", []) or []:
+            metadata = message.get("metadata") or {}
+            if metadata.get("event_type") != _OUTBOUND_EVENT_TYPE:
+                continue
+            payload = metadata.get("event_payload") or {}
+            if str(payload.get("idempotency_key", "")) == str(idempotency_key):
+                return True
+        return False
+    
+    async def _send_long_message(self, say, text: str, thread_ts: Optional[str] = None) -> None:
+        """Send a long message, splitting with markdown-aware chunking."""
+        from ._chunk import chunk_message, enforce_hard_cap
+
+        max_len = min(self.config.max_message_length, 4000)
+        
+        if not text or not text.strip():
+            logger.warning("Attempted to send empty message")
+            return
+
+        if len(text) <= max_len:
+            await say(text=text.strip(), thread_ts=thread_ts)
+        else:
+            chunks = chunk_message(text, max_length=max_len, preserve_fences=True)
+            # Guarantee no chunk exceeds the platform cap; an over-cap code
+            # fence would otherwise raise "msg_too_long" and drop the entire
+            # reply (Issue #4319).
+            chunks = enforce_hard_cap(chunks, max_len)
+            for chunk in chunks:
+                if chunk and chunk.strip():
+                    await say(text=chunk.strip(), thread_ts=thread_ts)
+    
+    async def _send_response_with_media(
+        self,
+        channel_id: str,
+        say,
+        response: str,
+        thread_ts: Optional[str] = None,
+    ) -> None:
+        """Send response, extracting and uploading any MEDIA: files."""
+        # Parse response for media
+        parsed = split_media_from_output(response)
+        text = parsed["text"]
+        media_urls = parsed.get("media_urls", [])
+        
+        # Send text first if present
+        if text:
+            await self._send_long_message(say, text, thread_ts=thread_ts)
+        
+        # Upload audio files to Slack
+        for media_path in media_urls:
+            if not os.path.exists(media_path):
+                logger.warning(f"Media file not found: {media_path}")
+                continue
+            
+            if is_audio_file(media_path) and self._client:
+                try:
+                    # Upload file to Slack
+                    await self._client.files_upload_v2(
+                        channel=channel_id,
+                        file=media_path,
+                        title=os.path.basename(media_path),
+                        thread_ts=thread_ts,
+                    )
+                except Exception as e:
+                    logger.error(f"Failed to upload audio to Slack: {e}")
+    
+    async def edit_message(
+        self,
+        channel_id: str,
+        message_id: str,
+        content: Union[str, Dict[str, Any]],
+    ) -> BotMessage:
+        """Edit an existing message."""
+        if not self._client:
+            raise RuntimeError("Bot not started")
+        
+        text = content if isinstance(content, str) else str(content)
+        
+        await self._client.chat_update(
+            channel=channel_id,
+            ts=message_id,
+            text=text,
+        )
+        
+        return BotMessage(
+            message_id=message_id,
+            content=text,
+            message_type=MessageType.EDIT,
+            channel=BotChannel(channel_id=channel_id),
+        )
+    
+    async def delete_message(
+        self,
+        channel_id: str,
+        message_id: str,
+    ) -> bool:
+        """Delete a message."""
+        if not self._client:
+            raise RuntimeError("Bot not started")
+        
+        try:
+            await self._client.chat_delete(
+                channel=channel_id,
+                ts=message_id,
+            )
+            return True
+        except Exception as e:
+            logger.error(f"Delete message error: {e}")
+            return False
+    
+    def on_message(self, handler: Callable[[BotMessage], Any]) -> Callable:
+        """Register a message handler."""
+        self._message_handlers.append(handler)
+        return handler
+    
+    def on_command(self, command: str) -> Callable:
+        """Decorator to register a command handler."""
+        def decorator(func: Callable) -> Callable:
+            self._command_handlers[command] = func
+            return func
+        return decorator
+    
+    async def send_typing(self, channel_id: str) -> None:
+        """Send typing indicator (not supported in Slack API)."""
+        pass
+    
+    async def add_reaction(self, channel_id: str, message_id: str, emoji: str) -> bool:
+        """Add a reaction to a message."""
+        if not self._client:
+            return False
+        
+        try:
+            # Map common Unicode emojis to Slack names
+            emoji_mapping = {
+                "🤔": "thinking_face",
+                "⏳": "hourglass",
+                "🔧": "wrench",
+                "✅": "white_check_mark",
+                "❌": "x",
+            }
+            
+            # If it's a Unicode emoji, try to map it
+            if emoji in emoji_mapping:
+                emoji_name = emoji_mapping[emoji]
+            else:
+                # Otherwise strip colons if present (for :emoji_name: format)
+                emoji_name = emoji.strip(':')
+            
+            await self._client.reactions_add(
+                channel=channel_id,
+                timestamp=message_id,
+                name=emoji_name,
+            )
+            return True
+        except Exception as e:
+            logger.debug(f"Failed to add reaction: {e}")
+            return False
+    
+    async def remove_reaction(self, channel_id: str, message_id: str, emoji: str) -> bool:
+        """Remove a reaction from a message."""
+        if not self._client:
+            return False
+        
+        try:
+            # Map common Unicode emojis to Slack names
+            emoji_mapping = {
+                "🤔": "thinking_face",
+                "⏳": "hourglass",
+                "🔧": "wrench",
+                "✅": "white_check_mark",
+                "❌": "x",
+            }
+            
+            # If it's a Unicode emoji, try to map it
+            if emoji in emoji_mapping:
+                emoji_name = emoji_mapping[emoji]
+            else:
+                # Otherwise strip colons if present (for :emoji_name: format)
+                emoji_name = emoji.strip(':')
+            
+            await self._client.reactions_remove(
+                channel=channel_id,
+                timestamp=message_id,
+                name=emoji_name,
+            )
+            return True
+        except Exception as e:
+            logger.debug(f"Failed to remove reaction: {e}")
+            return False
+    
+    async def get_user(self, user_id: str) -> Optional[BotUser]:
+        """Get user information."""
+        if not self._client:
+            return None
+        
+        try:
+            response = await self._client.users_info(user=user_id)
+            user = response["user"]
+            return BotUser(
+                user_id=user["id"],
+                username=user.get("name"),
+                display_name=user.get("real_name") or user.get("name"),
+                is_bot=user.get("is_bot", False),
+            )
+        except Exception:
+            return None
+    
+    async def get_channel(self, channel_id: str) -> Optional[BotChannel]:
+        """Get channel information."""
+        if not self._client:
+            return None
+        
+        try:
+            response = await self._client.conversations_info(channel=channel_id)
+            channel = response["channel"]
+            channel_type = "dm" if channel.get("is_im") else "channel"
+            return BotChannel(
+                channel_id=channel["id"],
+                name=channel.get("name"),
+                channel_type=channel_type,
+            )
+        except Exception:
+            return None
+    
+    async def _list_channels_async(self) -> List["ChannelRef"]:
+        """Paginate the Slack Web API for every reachable conversation."""
+        from .delivery import ChannelRef
+
+        out: List[ChannelRef] = []
+        if not self._client:
+            return out
+
+        cursor: Optional[str] = None
+        for _ in range(_MAX_LIST_CHANNELS_PAGES):
+            resp = await self._client.conversations_list(
+                cursor=cursor,
+                limit=200,
+                types="public_channel,private_channel",
+                exclude_archived=True,
+            )
+            for c in resp.get("channels", []) or []:
+                cid = c.get("id")
+                if not cid:
+                    continue
+                out.append(
+                    ChannelRef(id=cid, name=c.get("name"), type="channel")
+                )
+            cursor = (resp.get("response_metadata") or {}).get("next_cursor")
+            if not cursor:
+                break
+        return out
+
+    def list_channels(self) -> List["ChannelRef"]:
+        """Enumerate reachable Slack channels for the channel directory.
+
+        Consumed synchronously by
+        :meth:`ChannelDirectory.refresh_from_adapters`, but the Slack Web client
+        is async, so the coroutine is driven to completion here. If an event
+        loop is already running in this thread, the work is dispatched to a
+        short-lived worker thread to avoid re-entrancy; otherwise it runs on a
+        transient loop. Any failure degrades to an empty list, leaving the
+        adapter observed-only.
+        """
+        if not self._client:
+            return []
+
+        try:
+            import asyncio
+
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                return asyncio.run(self._list_channels_async())
+
+            # A loop is already running in this thread — run in a worker thread.
+            import concurrent.futures
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(
+                    lambda: asyncio.run(self._list_channels_async())
+                )
+                return future.result(timeout=_LIST_CHANNELS_TIMEOUT)
+        except Exception as e:  # noqa: BLE001 — enumeration is best-effort
+            logger.warning("Slack list_channels failed: %s", e)
+            return []
+
+    async def probe(self):
+        """Test Slack API connectivity without starting the bot."""
+        from praisonaiagents.bots import ProbeResult
+        started = time.time()
+        try:
+            import aiohttp
+            url = "https://slack.com/api/auth.test"
+            headers = {"Authorization": f"Bearer {self._token}"}
+            async with aiohttp.ClientSession() as session:
+                async with session.post(url, headers=headers, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                    data = await resp.json()
+                    elapsed = (time.time() - started) * 1000
+                    if data.get("ok"):
+                        return ProbeResult(
+                            ok=True, platform="slack", elapsed_ms=elapsed,
+                            bot_username=data.get("user"),
+                            details={"team": data.get("team"), "team_id": data.get("team_id"), "user_id": data.get("user_id")},
+                        )
+                    else:
+                        return ProbeResult(ok=False, platform="slack", elapsed_ms=elapsed, error=data.get("error", "Unknown error"))
+        except Exception as e:
+            return ProbeResult(ok=False, platform="slack", elapsed_ms=(time.time() - started) * 1000, error=str(e))
+
+    async def health(self):
+        """Get detailed health status of the Slack bot."""
+        return await self._default_health()
+
+    def _format_status(self) -> str:
+        """Format /status response."""
+        return format_status(self._agent, self.platform, self._started_at, self._is_running)
+    
+    def _format_help(self) -> str:
+        """Format /help response."""
+        extra = {cmd: "Custom command" for cmd in self._command_handlers}
+        return format_help(self._agent, self.platform, extra)
+    
+    def _slack_note_human_once(self, event: Dict[str, Any]) -> None:
+        """Reset the chain once per human message, not once per listener.
+
+        Slack can deliver one human mention to both listeners; a second reset
+        could remove a bot chain that started between the two callbacks.
+        """
+        key = _slack_message_key(event)
+        ts = key[1]
+        seen = self.__dict__.setdefault("_slack_human_seen", {})
+        if ts and key in seen:
+            return
+        guard = getattr(self, "_bot_loop_guard", None)
+        note_human = getattr(guard, "note_human", None) if guard is not None else None
+        if note_human is not None:
+            note_human(_slack_conversation_id(event))
+        if ts:
+            seen[key] = None
+            if len(seen) > 1024:
+                del seen[next(iter(seen))]
+
+    def _slack_bot_turn_allowed(self, event: Dict[str, Any]) -> bool:
+        """Admit a bot-authored event, counting each Slack message once.
+
+        Slack can deliver one bot post to both the ``message`` and
+        ``app_mention`` listeners. Recounting it would spend two chain hops on
+        one turn, so the same message identity is admitted once per adapter.
+        """
+        key = _slack_message_key(event)
+        ts = key[1]
+        seen = self.__dict__.setdefault("_slack_loop_seen", {})
+        if ts and key in seen:
+            # A redelivery of a message already admitted. Allow it again and a
+            # retry would bypass a cooldown the chain has since entered.
+            return False
+        allowed = self._bot_sender_allowed(event)
+        if allowed and ts:
+            seen[key] = None
+            if len(seen) > 1024:
+                del seen[next(iter(seen))]
+        return allowed
+
+    def _bot_sender_allowed(self, event: Dict[str, Any]) -> bool:
+        """Whether a bot-authored Slack event may be dispatched (#5062).
+
+        Slack surfaces the sending app via ``bot_id`` (not ``user``), so the
+        loop-guard pair is keyed on that. Our own posts echo back with our
+        ``bot_id``; those are always dropped (self-messages) regardless of
+        ``allow_bots`` to avoid the agent answering itself. Otherwise returns
+        ``False`` (drop) unless the channel opted into bot-authored messages and
+        the pair is still within the ``BotLoopGuard`` budget.
+        """
+        sender_bot_id = _slack_author_bot_id(event) or str(event.get("user") or "")
+        self_id = str(getattr(self, "_self_bot_id", "") or "")
+        # Never react to ourselves: Slack echoes our own posts back with our
+        # authenticated ``bot_id`` (#5062).
+        if self_id and sender_bot_id == self_id:
+            return False
+        sender = BotUser(user_id=sender_bot_id, is_bot=True)
+        return self.bot_loop_allows(
+            sender,
+            self_bot_id=self_id,
+            conversation_id=_slack_conversation_id(event),
+        )
+
+    def _convert_event_to_message(self, event: Dict[str, Any]) -> BotMessage:
+        """Convert Slack event to BotMessage."""
+        sender = BotUser(
+            user_id=event.get("user", ""),
+            username=event.get("user", ""),
+        )
+        
+        channel_type = "dm" if event.get("channel_type") == "im" else "channel"
+        channel = BotChannel(
+            channel_id=event.get("channel", ""),
+            channel_type=channel_type,
+        )
+        
+        text = event.get("text", "")
+        msg_type = MessageType.TEXT
+        
+        return BotMessage(
+            message_id=event.get("ts", ""),
+            content=text,
+            message_type=msg_type,
+            sender=sender,
+            channel=channel,
+            timestamp=float(event.get("ts", "0").split(".")[0]) if event.get("ts") else 0,
+            thread_id=event.get("thread_ts"),
+        )
+    
+    # Adapter methods for pairing system
+    def _register_interactive_handlers(self):
+        """Register handlers for interactive callbacks."""
+        registry = self._interactive_registry
+        
+        # Register handler for command callbacks
+        async def handle_command_callback(ctx):
+            """Handle command callbacks from buttons."""
+            payload = ctx.platform_data.get("decoded_payload", {})
+            command = payload.get("command", "")
+            
+            # Get the Slack body and action objects
+            body = ctx.platform_data.get("body")
+            action = ctx.platform_data.get("action")
+            if not body or not action:
+                return None
+            
+            # Parse the command (remove leading slash if present)
+            if command.startswith("/"):
+                command = command[1:]
+            
+            # Split command and args
+            parts = command.split(maxsplit=1)
+            cmd_name = parts[0] if parts else ""
+            cmd_args = parts[1] if len(parts) > 1 else ""
+            
+            # Check if command exists in handlers
+            if cmd_name in self._command_handlers:
+                handler = self._command_handlers[cmd_name]
+                try:
+                    # Create a minimal message object for the handler
+                    from praisonaiagents.bots import BotMessage, BotUser, BotChannel
+                    message = BotMessage(
+                        message_id=body.get("message", {}).get("ts", ""),
+                        content=f"/{command}",
+                        sender=BotUser(user_id=ctx.user_id),
+                        channel=BotChannel(channel_id=ctx.chat_id or ""),
+                        metadata={
+                            "command": cmd_name,
+                            "command_args": cmd_args
+                        }
+                    )
+                    
+                    if asyncio.iscoroutinefunction(handler):
+                        await handler(message)
+                    else:
+                        handler(message)
+                    
+                    # Update the message to show command was executed
+                    if "message" in body:
+                        blocks = body["message"]["blocks"]
+                        blocks = [block for block in blocks if block["type"] != "actions"]
+                        blocks.append({
+                            "type": "section",
+                            "text": {
+                                "type": "mrkdwn",
+                                "text": f"✅ Command executed: /{cmd_name}"
+                            }
+                        })
+                        
+                        await self._client.chat_update(
+                            channel=body["channel"]["id"],
+                            ts=body["message"]["ts"],
+                            blocks=blocks,
+                            text=body["message"]["text"]
+                        )
+                    return f"Command {cmd_name} executed"
+                except Exception as e:
+                    logger.error(f"Command handler error: {e}")
+                    return f"Error: {e}"
+            
+            logger.debug(f"Unknown command from button: {cmd_name}")
+            return None
+        
+        # Register the command handler
+        registry.register("command", handle_command_callback)
+        
+        # Register handler for pairing callbacks using the new system
+        async def handle_pairing_callback(ctx):
+            """Handle pairing callbacks through the new registry."""
+            body = ctx.platform_data.get("body")
+            if not body:
+                return None
+            
+            # The pairing handler already exists, we just wrap it
+            result = await self._pairing_callback_handler.handle_approval_callback(
+                callback_data=ctx.callback_data,
+                owner_user_id=ctx.user_id,
+                bot_adapter=self
+            )
+            
+            # Update the message with result
+            if "message" in body:
+                blocks = body["message"]["blocks"]
+                blocks = [block for block in blocks if block["type"] != "actions"]
+                blocks.append({
+                    "type": "section",
+                    "text": {
+                        "type": "mrkdwn",
+                        "text": result.message
+                    }
+                })
+                
+                await self._client.chat_update(
+                    channel=body["channel"]["id"],
+                    ts=body["message"]["ts"],
+                    blocks=blocks,
+                    text=body["message"]["text"]
+                )
+            
+            return f"Pairing {result.action}"
+        
+        # Register the pairing handler
+        registry.register("pair", handle_pairing_callback)
+    
+    async def send_approval_dm(
+        self, 
+        owner_user_id: str, 
+        user_name: str, 
+        code: str, 
+        channel: str,
+        user_id: str
+    ) -> Optional[str]:
+        """Send approval DM to owner with inline buttons."""
+        if not self._client:
+            return None
+        
+        try:
+            blocks = PairingUIBuilder.create_slack_blocks(
+                user_name=user_name,
+                code=code,
+                channel=channel,
+                user_id=user_id
+            )
+            
+            # Send direct message
+            response = await self._client.chat_postMessage(
+                channel=owner_user_id,
+                text=f"{user_name} wants to chat. Approve access?",
+                blocks=blocks
+            )
+            
+            return response["ts"]
+            
+        except Exception as e:
+            logger.error(f"Failed to send approval DM: {e}")
+            return None
+    
+    async def reply(self, chat_id: str, text: str) -> None:
+        """Reply to a chat/DM with a text message."""
+        if not self._client:
+            return
+        
+        try:
+            await self._client.chat_postMessage(
+                channel=chat_id,
+                text=text
+            )
+        except Exception as e:
+            logger.error(f"Failed to send reply: {e}")

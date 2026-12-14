@@ -1,0 +1,1212 @@
+"""
+Serve CLI Feature Handler
+
+Provides CLI commands for launching PraisonAI servers:
+- praisonai serve agents - Launch agents as HTTP API
+- praisonai serve recipe - Launch recipe runner
+- praisonai serve mcp - Launch MCP server
+- praisonai serve tools - Launch tools as MCP server
+- praisonai serve a2a - Launch A2A server
+- praisonai serve a2u - Launch A2U event stream server
+- praisonai serve jobs - Launch async jobs API server
+- praisonai serve unified - Launch unified server with all providers
+
+All servers include the unified discovery endpoint at /__praisonai__/discovery.
+"""
+
+import os
+import sys
+import logging
+import uuid
+from typing import Any, Dict, List, Optional
+
+# Upper bound on a single /agents query to avoid unbounded prompt payloads.
+_MAX_QUERY_CHARS = 32_000
+
+
+class ServeArgumentError(ValueError):
+    """Raised when ``praisonai serve`` options cannot be parsed."""
+
+
+def _query_from_body(body: Any) -> str:
+    """Extract a bounded ``query``/``message`` string from a JSON request body."""
+    from fastapi import HTTPException
+
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Request body must be a JSON object")
+    query = body.get("query", "") or body.get("message", "")
+    if not isinstance(query, str):
+        raise HTTPException(status_code=400, detail="Invalid request")
+    if len(query) > _MAX_QUERY_CHARS:
+        raise HTTPException(status_code=413, detail="Query too long")
+    return query
+
+
+def _log_error_id() -> str:
+    """Log the active exception server-side and return its correlation id."""
+    error_id = uuid.uuid4().hex
+    logging.getLogger(__name__).exception("serve agents request failed [%s]", error_id)
+    return error_id
+
+
+def _internal_error():
+    """500 response that never echoes exception text (paths, provider bodies,
+    config) to clients; the cause is logged server-side under a correlation id."""
+    from fastapi.responses import JSONResponse
+
+    error_id = _log_error_id()
+    return JSONResponse(
+        {"error": "Internal server error", "error_id": error_id},
+        status_code=500,
+    )
+
+
+_LOCALHOST_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+# Env var carrying the JSON-serialised {"builder": name, "config": {...}} used by
+# ``_serve_app_factory`` when ``serve --reload`` hands uvicorn an import string
+# instead of a live app object (uvicorn silently drops reload for instances).
+_SERVE_RELOAD_ENV = "PRAISONAI_SERVE_RELOAD_SPEC"
+
+
+def _serve_app_factory() -> Any:
+    """Uvicorn app-factory for ``praisonai serve --reload``.
+
+    Uvicorn requires an import string (not a live app object) to enable reload;
+    passing an instance silently disables it. ``_run_server`` serialises the
+    chosen app-builder + parsed config into :data:`_SERVE_RELOAD_ENV` and hands
+    uvicorn ``"praisonai.cli.features.serve:_serve_app_factory"`` so reload
+    actually works.
+    """
+    import json
+
+    raw = os.environ.get(_SERVE_RELOAD_ENV)
+    if not raw:
+        raise RuntimeError(
+            "_serve_app_factory called without a reload spec; "
+            "_run_server must set it before enabling reload."
+        )
+    spec = json.loads(raw)
+    handler = ServeHandler()
+    builder = getattr(handler, spec["builder"])
+    from praisonaiagents.agent.origin_guard import guard_loopback_requests
+
+    return guard_loopback_requests(builder(spec["config"]), spec["config"].get("host"))
+
+
+def _install_api_key_middleware(
+    app: Any,
+    api_key: Optional[str],
+    public_paths: Optional[set] = None,
+) -> None:
+    """Enforce --api-key; a keyless app refuses cross-site (foreign Origin) requests."""
+    if not api_key:
+        from praisonaiagents.agent.origin_guard import guard_loopback_requests
+
+        app.add_middleware(guard_loopback_requests, host=None)
+        return
+
+    from praisonai._api_auth import build_api_key_middleware
+
+    public = public_paths or {"/health", "/", "/.well-known/agent.json"}
+
+    app.add_middleware(build_api_key_middleware(api_key, public))
+
+
+def _require_key(host: str, api_key: Optional[str], command: str, setting: str) -> None:
+    """Shared bind guard; keeps the CLI's SystemExit for a keyless public bind."""
+    from praisonaiagents.agent.launch_security import require_bind_token
+
+    try:
+        require_bind_token(host, api_key, server=f"praisonai serve {command}", hint=f"Set {setting}")
+    except ValueError as e:
+        raise SystemExit(str(e)) from None
+
+
+class ServeHandler:
+    """
+    CLI handler for serve operations.
+    
+    Commands:
+    - agents: Launch agents as HTTP API
+    - recipe: Launch recipe runner
+    - mcp: Launch MCP server
+    - tools: Launch tools as MCP server
+    - a2a: Launch A2A server
+    - a2u: Launch A2U event stream server
+    - jobs: Launch async jobs API server
+    - unified: Launch unified server
+    """
+    
+    EXIT_SUCCESS = 0
+    EXIT_GENERAL_ERROR = 1
+    EXIT_VALIDATION_ERROR = 2
+    
+    DEFAULT_HOST = "127.0.0.1"
+    DEFAULT_PORT = 8765
+    
+    def __init__(self):
+        """Initialize the handler."""
+        pass
+    
+    def handle(self, args: List[str]) -> int:
+        """
+        Handle serve subcommand.
+        
+        Args:
+            args: Command arguments
+            
+        Returns:
+            Exit code
+        """
+        if not args:
+            self._print_help()
+            return self.EXIT_SUCCESS
+        
+        command = args[0]
+        remaining = args[1:]
+        
+        commands = {
+            "agents": self.cmd_agents,
+            "recipe": self.cmd_recipe,
+            "mcp": self.cmd_mcp,
+            "tools": self.cmd_tools,
+            "a2a": self.cmd_a2a,
+            "a2u": self.cmd_a2u,
+            "jobs": self.cmd_jobs,
+            "unified": self.cmd_unified,
+            "help": lambda _: self._print_help() or self.EXIT_SUCCESS,
+            "--help": lambda _: self._print_help() or self.EXIT_SUCCESS,
+            "-h": lambda _: self._print_help() or self.EXIT_SUCCESS,
+        }
+        
+        if command in commands:
+            try:
+                return commands[command](remaining)
+            except ServeArgumentError as e:
+                self._print_error(str(e))
+                return self.EXIT_VALIDATION_ERROR
+        else:
+            self._print_error(f"Unknown command: {command}")
+            self._print_help()
+            return self.EXIT_GENERAL_ERROR
+    
+    def _print_help(self):
+        """Print help message."""
+        help_text = """
+[bold cyan]PraisonAI Serve[/bold cyan]
+
+Launch PraisonAI servers with unified discovery support.
+
+[bold]Usage:[/bold]
+  praisonai serve <command> [options]
+
+[bold]Commands:[/bold]
+  agents            Launch agents as HTTP API
+  recipe            Launch recipe runner server
+  mcp               Launch MCP server (HTTP mode)
+  tools             Launch tools as MCP server
+  a2a               Launch A2A protocol server
+  a2u               Launch A2U event stream server
+  jobs              Launch async jobs API server
+  unified           Launch unified server with all providers
+
+[bold]Common Options:[/bold]
+  --host <host>     Server host (default: 127.0.0.1)
+  --port <port>     Server port (default: 8765)
+  --reload          Enable hot reload
+  --api-key <key>   API key for authentication
+
+[bold]Agents Options:[/bold]
+  --file <path>     Agents YAML file (default: agents.yaml)
+  --path <path>     API endpoint path (default: /agents)
+
+[bold]Recipe Options:[/bold]
+  --config <path>   Config file path (serve.yaml)
+  --preload         Preload all recipes
+
+[bold]MCP Options:[/bold]
+  --transport       Transport type: http, sse (default: http)
+
+[bold]Examples:[/bold]
+  praisonai serve agents --file agents.yaml --port 8000
+  praisonai serve recipe --port 8765
+  praisonai serve mcp --transport http --port 8080
+  praisonai serve tools --port 8081
+  praisonai serve a2a --port 8082
+  praisonai serve jobs --port 8005
+  praisonai serve unified --port 8765
+
+[bold]Jobs Options:[/bold]
+  --port <port>     Server port (default: 8005)
+  --db <path>       SQLite path for job persistence (PRAISONAI_JOBS_DB_PATH)
+
+[bold]Discovery:[/bold]
+  All servers expose /__praisonai__/discovery for unified endpoint discovery.
+
+[bold]A2UI / AG-UI rendering:[/bold]
+  For live A2UI surfaces in a web UI, use PraisonAIUI (POST /agui SSE + /api/surfaces):
+    pip install praisonaiui praisonaiagents[a2ui]
+  See docs: Integrate A2UI with Your Frontend.
+  Use `praisonai endpoints` to interact with any server.
+"""
+        self._print_rich(help_text)
+    
+    def _print_rich(self, text: str):
+        """Print with rich formatting if available."""
+        try:
+            from rich import print as rprint
+            rprint(text)
+        except ImportError:
+            import re
+            plain = re.sub(r'\[/?[^\]]+\]', '', text)
+            print(plain)
+    
+    def _print_error(self, message: str):
+        """Print error message."""
+        try:
+            from rich import print as rprint
+            rprint(f"[red]Error: {message}[/red]")
+        except ImportError:
+            print(f"Error: {message}", file=sys.stderr)
+    
+    def _print_success(self, message: str):
+        """Print success message."""
+        try:
+            from rich import print as rprint
+            rprint(f"[green]✓ {message}[/green]")
+        except ImportError:
+            print(f"✓ {message}")
+    
+    def _parse_args(self, args: List[str], spec: Dict[str, Any]) -> Dict[str, Any]:
+        """Parse and validate ``--key value`` and ``--key=value`` options."""
+        result = {key: details.get("default") for key, details in spec.items()}
+        tokens = iter(args)
+        for arg in tokens:
+            if not arg.startswith("--"):
+                raise ServeArgumentError("unexpected positional argument")
+
+            name, separator, value = arg[2:].partition("=")
+            key = name.replace("-", "_")
+            if key not in spec:
+                raise ServeArgumentError(f"unrecognized option: --{name}")
+            option = spec[key]
+            if option.get("flag"):
+                if separator:
+                    raise ServeArgumentError(f"option --{name} does not take a value")
+                result[key] = True
+                continue
+
+            if not separator:
+                value = next(tokens, None)
+                if value is None or value.startswith("--"):
+                    raise ServeArgumentError(f"option --{name} expects a value")
+            if option.get("type") == "int":
+                try:
+                    value = int(value)
+                except ValueError:
+                    raise ServeArgumentError(
+                        f"option --{name}: invalid int value: {value!r}"
+                    ) from None
+            result[key] = value
+        return result
+
+    def cmd_agents(self, args: List[str]) -> int:
+        """Launch agents as HTTP API."""
+        spec = {
+            "file": {"default": "agents.yaml"},
+            "host": {"default": self.DEFAULT_HOST},
+            "port": {"default": self.DEFAULT_PORT, "type": "int"},
+            "path": {"default": "/agents"},
+            "reload": {"flag": True, "default": False},
+            "api_key": {"default": None},
+        }
+        parsed = self._parse_args(args, spec)
+        
+        # Check if agents file exists
+        if not os.path.exists(parsed["file"]):
+            self._print_error(f"Agents file not found: {parsed['file']}")
+            return self.EXIT_VALIDATION_ERROR
+        
+        try:
+            self._print_success(f"Starting agents server on {parsed['host']}:{parsed['port']}")
+            print(f"  Agents file: {parsed['file']}")
+            print(f"  Endpoint: {parsed['path']}")
+            print("  Discovery: /__praisonai__/discovery")
+            
+            # Run server. Pass a lazy builder so the app is built once: the
+            # non-reload path builds it here; the reload path rebuilds it in the
+            # worker process from reload_spec (so we don't build+discard here).
+            self._run_server(
+                None,
+                parsed["host"],
+                parsed["port"],
+                parsed["reload"],
+                reload_spec={"builder": "_create_agents_app", "config": parsed},
+                app_builder=lambda: self._create_agents_app(parsed),
+            )
+            
+        except ImportError as e:
+            self._print_error(f"Missing dependency: {e}")
+            print("Install with: pip install praisonai[serve]")
+            return self.EXIT_GENERAL_ERROR
+        except Exception as e:
+            self._print_error(str(e))
+            return self.EXIT_GENERAL_ERROR
+        
+        return self.EXIT_SUCCESS
+    
+    def _create_agents_app(self, config: Dict[str, Any]) -> Any:
+        """Create FastAPI app for agents."""
+        from contextlib import asynccontextmanager
+
+        from fastapi import FastAPI, HTTPException, Request
+        from fastapi.responses import JSONResponse
+        from pydantic import BaseModel, Field
+        
+        from praisonai.endpoints.discovery import (
+            create_discovery_document,
+            EndpointInfo,
+            ProviderInfo,
+        )
+        from praisonai.endpoints.server import add_discovery_routes
+        
+        # Validate the agents YAML parses (file existence already checked in
+        # cmd_agents); the cached generator re-reads it at startup. Capture the
+        # YAML-declared framework so the cached generator honours it (crewai,
+        # autogen, ...) instead of being pinned to praisonai; None -> registry
+        # default, matching praisonai.run/arun.
+        import yaml
+        with open(config["file"]) as f:
+            _yaml_config = yaml.safe_load(f) or {}
+        yaml_framework = _yaml_config.get("framework")
+
+        # Security: POST /agents can drive YAML-defined tools (execute_command,
+        # write_file, ...) through the LLM tool-calling loop. Refuse to bind a
+        # non-localhost host without an API key, mirroring jobs/server.py.
+        host = config.get("host", self.DEFAULT_HOST)
+        api_key = config.get("api_key") or os.environ.get("PRAISONAI_SERVE_API_KEY")
+        _require_key(host, api_key, "agents", "--api-key (or PRAISONAI_SERVE_API_KEY)")
+
+        # Create discovery document
+        discovery = create_discovery_document(server_name="praisonai-agents")
+        discovery.add_provider(ProviderInfo(
+            type="agents-api",
+            name="Agents API",
+            description="Agent HTTP API endpoints",
+            capabilities=["invoke", "health"],
+        ))
+
+        # Cache one AgentsGenerator at startup, but only to keep its *immutable*
+        # heavy pieces warm: the resolved adapter, config_list, tool resolver and
+        # tool-timeout thread pool. Each request then builds a cheap per-request
+        # generator that borrows those pieces and carries its own cli_config, so
+        # concurrent requests never share mutable state and are not serialised
+        # behind a lock. The cached generator owns (and later shuts down) the
+        # borrowed executor; per-request generators treat it as borrowed.
+        import asyncio
+
+        @asynccontextmanager
+        async def _agents_lifespan(app):
+            gen = None
+            try:
+                from praisonai._entrypoint import _resolve_run_inputs
+                from praisonai.agents_generator import AgentsGenerator
+                adapter, config_list = await asyncio.to_thread(
+                    _resolve_run_inputs, yaml_framework
+                )
+                gen = AgentsGenerator(
+                    agent_file=config["file"],
+                    framework=adapter.name,
+                    config_list=config_list,
+                    adapter=adapter,
+                )
+            except Exception as e:
+                logging.getLogger(__name__).warning(
+                    f"Could not cache AgentsGenerator, falling back to per-request "
+                    f"runs: {e}"
+                )
+            app.state.generator = gen
+            try:
+                yield
+            finally:
+                if gen is not None:
+                    gen.close()
+
+        # Create app
+        app = FastAPI(
+            title="PraisonAI Agents API",
+            description="HTTP API for PraisonAI Agents",
+            lifespan=_agents_lifespan,
+        )
+        
+        # Add discovery routes
+        add_discovery_routes(app, discovery)
+        
+        # Mount agent_invoke router for n8n integration. We intentionally do NOT
+        # seed the registry with hand-rolled PraisonAgent instances built from raw
+        # YAML: that path silently dropped tool_timeout/approval/guardrails/retry.
+        # Both /agents routes now run the cached AgentsGenerator instead, so a
+        # single YAML -> agent lowering applies uniformly.
+        try:
+            from praisonai.api import agent_invoke
+            # Only mount router if FastAPI is available and router exists
+            if getattr(agent_invoke, 'FASTAPI_AVAILABLE', False) and hasattr(agent_invoke, 'router'):
+                app.include_router(agent_invoke.router)
+            else:
+                logging.getLogger(__name__).warning("FastAPI not available, agent_invoke router not mounted")
+            
+        except ImportError as e:
+            logging.getLogger(__name__).warning(f"Could not load agent invoke router: {e}")
+        
+        # Request model. ``agent`` is accepted for backward/n8n compatibility but
+        # is not used to select a single role: POST /agents runs the full YAML
+        # workflow through the cached generator (see invoke_agents).
+        class AgentQuery(BaseModel):
+            query: str = Field(..., max_length=_MAX_QUERY_CHARS)
+            agent: Optional[str] = Field(None, max_length=256)  # Accepted for compatibility; ignored
+        
+        # Create endpoint for agents
+        path = config["path"]
+        
+        async def _run_query(request: Request, query: str) -> str:
+            """Run a query on a per-request generator that borrows the cached
+            generator's warm, immutable pieces (adapter, config_list, tool
+            resolver, tool-timeout pool) while carrying its own cli_config. This
+            keeps the same YAML -> agent lowering (ToolResolver, tool_timeout,
+            approval, guardrails, retry) without sharing mutable state, so
+            concurrent requests are not serialised. Falls back to praisonai.arun
+            if the cached prep is unavailable."""
+            cached = getattr(request.app.state, "generator", None)
+            cli_cfg = {"topic": query} if query else None
+            if cached is not None:
+                from praisonai.agents_generator import AgentsGenerator
+                gen = AgentsGenerator(
+                    agent_file=cached.agent_file,
+                    framework=cached.framework,
+                    config_list=cached.config_list,
+                    adapter=cached._adapter,
+                    adapter_registry=cached._adapter_registry,
+                    tool_resolver=cached.tool_resolver,
+                    tool_timeout_executor=cached._get_tool_timeout_executor(),
+                    cli_config=cli_cfg,
+                )
+                # Delegate the timeout thread-pool lifecycle to the cached owner:
+                # per-request generators borrow the pool, so leak accounting and
+                # recycling must happen on the owner (whose _leaked_workers is
+                # actually watched). Wiring the wrapper factory/leak callback to
+                # the cached generator keeps a stuck sync tool from silently
+                # exhausting the shared pool across requests.
+                gen._get_tool_timeout_executor = cached._get_tool_timeout_executor
+                gen._note_leaked_worker = cached._note_leaked_worker
+                gen._timeout_owner_key = cached._timeout_owner_key
+                return await gen.agenerate_crew_and_kickoff()
+            # Fallback: build a one-shot generator via the native async entrypoint.
+            # framework=None lets arun honour the YAML-declared framework (or the
+            # registry default), matching the cached generator above.
+            import praisonai
+            return await praisonai.arun(
+                agent_file=config["file"],
+                framework=yaml_framework,
+                cli_config=cli_cfg,
+            )
+
+        @app.post(path)
+        async def invoke_agents(request: Request, query_data: AgentQuery = None):
+            """Invoke agents with a query."""
+            if query_data is None:
+                try:
+                    body = await request.json()
+                except Exception:
+                    raise HTTPException(status_code=400, detail="Invalid request")
+                query = _query_from_body(body)
+            else:
+                query = query_data.query
+
+            try:
+                result = await _run_query(request, query)
+                return {"response": result}
+            except Exception:
+                return _internal_error()
+
+        # Add simple /agents/{agent_name} endpoint for n8n compatibility. The
+        # path segment is accepted as a compatibility alias only: it runs the
+        # same cached generator (full YAML workflow) as POST /agents, so identical
+        # YAML produces identical behaviour instead of silently dropping
+        # tool_timeout/approval/guardrails via a hand-rolled per-agent path. It
+        # does NOT select a single role; use the workflow's own routing for that.
+        @app.post("/agents/{agent_name}")
+        async def invoke_single_agent(agent_name: str, request: Request):
+            """Invoke the agents workflow (n8n compatibility alias).
+
+            ``agent_name`` is accepted for URL compatibility but the full YAML
+            workflow is executed; it does not select an individual role.
+            """
+            try:
+                body = await request.json()
+            except Exception:
+                raise HTTPException(status_code=400, detail="Invalid request")
+            query = _query_from_body(body)
+
+            if not query:
+                raise HTTPException(status_code=400, detail="No query or message provided")
+
+            try:
+                result = await _run_query(request, query)
+                return {"response": str(result)}
+            except Exception:
+                return _internal_error()
+        
+        # Add endpoint to discovery
+        discovery.add_endpoint(EndpointInfo(
+            name=path.lstrip("/"),
+            description="Invoke agents workflow",
+            provider_type="agents-api",
+            input_schema={"type": "object", "properties": {"query": {"type": "string"}, "agent": {"type": "string", "description": "Accepted for compatibility; ignored"}}},
+            streaming=["none"],
+        ))
+        
+        discovery.add_endpoint(EndpointInfo(
+            name="agents/{agent_name}",
+            description=(
+                "n8n compatibility alias — runs the full agents workflow; "
+                "agent_name does not select an individual role"
+            ),
+            provider_type="agents-api",
+            input_schema={"type": "object", "properties": {"query": {"type": "string"}}},
+            streaming=["none"],
+        ))
+        
+        # Root endpoint. The YAML-backed workflow is served on ``path`` and its
+        # ``/{agent_name}`` alias. The mounted n8n router
+        # (/api/v1/agents/{agent_id}/invoke) resolves only agents added via
+        # register_agent(); it is not seeded from the served YAML, so it is
+        # advertised separately to avoid implying YAML roles are invokable there.
+        @app.get("/")
+        async def root():
+            return {
+                "message": "PraisonAI Agents API",
+                "endpoints": [path, "/agents/{agent_name}"],
+                "registry_api": "/api/v1/agents/{agent_id}/invoke",
+                "discovery": "/__praisonai__/discovery",
+            }
+
+        # Enforce the resolved key (flag or PRAISONAI_SERVE_API_KEY). No-ops only
+        # for a keyless localhost bind; non-localhost keyless binds already raised.
+        _install_api_key_middleware(app, api_key)
+        
+        return app
+    
+    def cmd_recipe(self, args: List[str]) -> int:
+        """Launch recipe runner server via WebSocketGateway."""
+        spec = {
+            "host": {"default": self.DEFAULT_HOST},
+            "port": {"default": self.DEFAULT_PORT, "type": "int"},
+            "recipe": {"default": None},
+            # Preserve the legacy options advertised by the wrapper and Code CLI.
+            "config": {"default": None},
+            "preload": {"flag": True, "default": False},
+            "reload": {"flag": True, "default": False},
+        }
+        parsed = self._parse_args(args, spec)
+        
+        recipe_name = parsed.get("recipe")
+        if not recipe_name:
+            self._print_error("A recipe name is required (e.g. --recipe my-recipe)")
+            return self.EXIT_VALIDATION_ERROR
+            
+        try:
+            self._print_success(f"Starting recipe gateway on {parsed['host']}:{parsed['port']}")
+            from praisonai_bot.cli.features.recipe_gateway import run_recipe_gateway
+
+            return run_recipe_gateway(
+                host=parsed["host"],
+                port=parsed["port"],
+                recipe_name=recipe_name,
+            )
+        except ImportError as e:
+            self._print_error(f"Missing dependency: {e}")
+            print("Install with: pip install praisonai[serve]")
+            return self.EXIT_GENERAL_ERROR
+        except Exception as e:
+            self._print_error(str(e))
+            return self.EXIT_GENERAL_ERROR
+    
+    def cmd_mcp(self, args: List[str]) -> int:
+        """Launch MCP server (DEPRECATED - use 'praisonai mcp serve' instead)."""
+        import sys
+        
+        # Print deprecation warning
+        print("\n[yellow]⚠ DEPRECATION WARNING:[/yellow]", file=sys.stderr)
+        print("[yellow]'praisonai serve mcp' is deprecated and will be removed in a future version.[/yellow]", file=sys.stderr)
+        print("[yellow]Please use 'praisonai mcp serve' instead.[/yellow]\n", file=sys.stderr)
+        
+        spec = {
+            "host": {"default": self.DEFAULT_HOST},
+            "port": {"default": 8080, "type": "int"},
+            "transport": {"default": "http-stream"},
+        }
+        parsed = self._parse_args(args, spec)
+
+        # Redirect to new MCP server CLI
+        try:
+            from praisonai.mcp_server.cli import handle_mcp_command
+
+            new_args = ["serve"]
+            new_args.extend(["--host", parsed["host"]])
+            new_args.extend(["--port", str(parsed["port"])])
+            new_args.extend(["--transport", parsed["transport"]])
+            
+            return handle_mcp_command(new_args)
+            
+        except ImportError as e:
+            self._print_error(f"Missing dependency: {e}")
+            return self.EXIT_GENERAL_ERROR
+        except Exception as e:
+            self._print_error(str(e))
+            return self.EXIT_GENERAL_ERROR
+    
+    def cmd_tools(self, args: List[str]) -> int:
+        """Launch tools as MCP server (DEPRECATED - use 'praisonai mcp serve' instead)."""
+        import sys
+        
+        # Print deprecation warning
+        print("\n[yellow]⚠ DEPRECATION WARNING:[/yellow]", file=sys.stderr)
+        print("[yellow]'praisonai serve tools' is deprecated and will be removed in a future version.[/yellow]", file=sys.stderr)
+        print("[yellow]Please use 'praisonai mcp serve' instead.[/yellow]\n", file=sys.stderr)
+        
+        spec = {
+            "host": {"default": self.DEFAULT_HOST},
+            "port": {"default": 8080, "type": "int"},
+        }
+        parsed = self._parse_args(args, spec)
+
+        # Redirect to new MCP server CLI
+        try:
+            from praisonai.mcp_server.cli import handle_mcp_command
+
+            new_args = ["serve"]
+            new_args.extend(["--host", parsed["host"]])
+            new_args.extend(["--port", str(parsed["port"])])
+            new_args.extend(["--transport", "http-stream"])
+            
+            return handle_mcp_command(new_args)
+            
+        except ImportError as e:
+            self._print_error(f"Missing dependency: {e}")
+            return self.EXIT_GENERAL_ERROR
+        except Exception as e:
+            self._print_error(str(e))
+            return self.EXIT_GENERAL_ERROR
+    
+    def cmd_a2a(self, args: List[str]) -> int:
+        """Launch A2A protocol server."""
+        spec = {
+            "host": {"default": self.DEFAULT_HOST},
+            "port": {"default": 8082, "type": "int"},
+            "file": {"default": "agents.yaml"},
+            "api_key": {"default": None},
+        }
+        parsed = self._parse_args(args, spec)
+
+        if not os.path.exists(parsed["file"]):
+            self._print_error(f"Agents file not found: {parsed['file']}")
+            return self.EXIT_VALIDATION_ERROR
+
+        try:
+            self._print_success(f"Starting A2A server on {parsed['host']}:{parsed['port']}")
+            print(f"  Agents file: {parsed['file']}")
+            print("  Agent Card: /.well-known/agent.json")
+            print("  Discovery: /__praisonai__/discovery")
+            
+            app = self._create_a2a_app(parsed)
+            self._run_server(app, parsed["host"], parsed["port"], False)
+            
+        except ImportError as e:
+            self._print_error(f"Missing dependency: {e}")
+            return self.EXIT_GENERAL_ERROR
+        except Exception as e:
+            self._print_error(str(e))
+            return self.EXIT_GENERAL_ERROR
+        
+        return self.EXIT_SUCCESS
+
+    @staticmethod
+    def _yaml_query_runner(agents_file: str) -> Any:
+        """Return ``async run(query) -> str`` executing the agents YAML workflow."""
+        import yaml
+        with open(agents_file) as f:
+            yaml_framework = (yaml.safe_load(f) or {}).get("framework")
+
+        async def run(query: str) -> str:
+            import praisonai
+            result = await praisonai.arun(
+                agent_file=agents_file,
+                framework=yaml_framework,
+                cli_config={"topic": query} if query else None,
+            )
+            return str(result)
+
+        return run
+
+    @staticmethod
+    def _add_a2a_route(app: Any, run_query: Any) -> None:
+        """Mount ``POST /a2a`` (JSON-RPC ``message/send``) backed by ``run_query``."""
+        @app.post("/a2a")
+        async def a2a_endpoint(request_data: dict):
+            """Handle A2A JSON-RPC requests."""
+            method = request_data.get("method")
+            params = request_data.get("params", {})
+            request_id = request_data.get("id")
+
+            if method != "message/send":
+                return {
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "error": {"code": -32601, "message": f"Method not found: {method}"},
+                }
+
+            message = params.get("message") if isinstance(params, dict) else None
+            parts = message.get("parts") if isinstance(message, dict) else None
+            text = "".join(
+                p["text"] for p in (parts if isinstance(parts, list) else [])
+                if isinstance(p, dict) and p.get("type") == "text" and isinstance(p.get("text"), str)
+            )
+            if not text:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "error": {"code": -32602, "message": "message/send requires a text part"},
+                }
+            if len(text) > _MAX_QUERY_CHARS:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "error": {"code": -32602, "message": "Query too long"},
+                }
+            try:
+                reply = await run_query(text)
+            except Exception:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "error": {
+                        "code": -32603,
+                        "message": "Internal server error",
+                        "data": {"error_id": _log_error_id()},
+                    },
+                }
+            return {
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "result": {
+                    "message": {
+                        "role": "assistant",
+                        "parts": [{"type": "text", "text": reply}],
+                    },
+                },
+            }
+
+    @staticmethod
+    def _resolve_api_key(config: Dict[str, Any], command: str) -> Optional[str]:
+        """Require an API key for non-localhost binds of agent-driving servers."""
+        api_key = config.get("api_key") or os.environ.get("PRAISONAI_SERVE_API_KEY")
+        _require_key(config.get("host", ServeHandler.DEFAULT_HOST), api_key, command,
+                     "--api-key (or PRAISONAI_SERVE_API_KEY)")
+        return api_key
+
+    def _create_a2a_app(self, config: Dict[str, Any]) -> Any:
+        """Create FastAPI app for A2A server."""
+        from fastapi import FastAPI
+
+        from praisonai.endpoints.discovery import (
+            create_discovery_document,
+            EndpointInfo,
+            ProviderInfo,
+        )
+        from praisonai.endpoints.server import add_discovery_routes
+
+        # POST /a2a runs the YAML workflow (and its tools); gate non-localhost.
+        api_key = self._resolve_api_key(config, "a2a")
+        run_query = self._yaml_query_runner(config["file"])
+
+        discovery = create_discovery_document(server_name="praisonai-a2a")
+        discovery.add_provider(ProviderInfo(
+            type="a2a",
+            name="A2A Protocol",
+            description="Agent-to-Agent communication",
+            capabilities=["agent-card", "message-send"],
+        ))
+        
+        app = FastAPI(
+            title="PraisonAI A2A Server",
+            description="A2A protocol server",
+        )
+        
+        add_discovery_routes(app, discovery)
+        
+        # Agent card
+        @app.get("/.well-known/agent.json")
+        async def agent_card():
+            """Return agent card for A2A discovery."""
+            return {
+                "name": "PraisonAI Agent",
+                "description": "PraisonAI Agent via A2A protocol",
+                "version": "1.0.0",
+                "url": f"http://{config.get('host', 'localhost')}:{config.get('port', 8082)}/a2a",
+                "capabilities": {
+                    "streaming": True,
+                    "pushNotifications": False,
+                },
+                "skills": [],
+            }
+        
+        @app.get("/status")
+        async def status():
+            """Return server status."""
+            return {"status": "ok", "name": "PraisonAI A2A", "version": "1.0.0"}
+
+        self._add_a2a_route(app, run_query)
+
+        discovery.add_endpoint(EndpointInfo(
+            name="a2a",
+            description="A2A protocol endpoint",
+            provider_type="a2a",
+            streaming=["sse"],
+        ))
+        
+        @app.get("/")
+        async def root():
+            return {
+                "message": "PraisonAI A2A Server",
+                "agent_card": "/.well-known/agent.json",
+                "discovery": "/__praisonai__/discovery",
+            }
+
+        _install_api_key_middleware(
+            app, api_key, {"/", "/status", "/.well-known/agent.json"}
+        )
+
+        return app
+    
+    def cmd_a2u(self, args: List[str]) -> int:
+        """Launch A2U event stream server."""
+        import os
+        spec = {
+            "host": {"default": self.DEFAULT_HOST},
+            "port": {"default": 8083, "type": "int"},
+        }
+        parsed = self._parse_args(args, spec)
+        host = parsed["host"]
+        try:
+            _require_key(host, os.environ.get("A2U_AUTH_TOKEN"), "a2u", "A2U_AUTH_TOKEN")
+        except SystemExit as e:
+            self._print_error(str(e))
+            return 4  # POLICY_DENIED
+        
+        try:
+            self._print_success(f"Starting A2U server on {parsed['host']}:{parsed['port']}")
+            print("  Events: /a2u/events/<stream>")
+            print("  Discovery: /__praisonai__/discovery")
+            
+            app = self._create_a2u_app(parsed)
+            self._run_server(app, parsed["host"], parsed["port"], False)
+            
+        except ImportError as e:
+            self._print_error(f"Missing dependency: {e}")
+            return self.EXIT_GENERAL_ERROR
+        except Exception as e:
+            self._print_error(str(e))
+            return self.EXIT_GENERAL_ERROR
+        
+        return self.EXIT_SUCCESS
+    
+    def _create_a2u_app(self, config: Dict[str, Any]) -> Any:
+        """Create FastAPI app for A2U server."""
+        from fastapi import FastAPI
+        
+        from praisonai.endpoints.discovery import (
+            create_discovery_document,
+            EndpointInfo,
+            ProviderInfo,
+        )
+        from praisonai.endpoints.server import add_discovery_routes
+        from praisonai.endpoints.a2u_server import create_a2u_routes
+        
+        discovery = create_discovery_document(server_name="praisonai-a2u")
+        discovery.add_provider(ProviderInfo(
+            type="a2u",
+            name="A2U Event Stream",
+            description="Agent-to-User event streaming",
+            capabilities=["subscribe", "stream"],
+        ))
+        
+        app = FastAPI(
+            title="PraisonAI A2U Server",
+            description="A2U event stream server",
+        )
+        
+        add_discovery_routes(app, discovery)
+        create_a2u_routes(app)
+        
+        discovery.add_endpoint(EndpointInfo(
+            name="events",
+            description="Agent event stream",
+            provider_type="a2u",
+            streaming=["sse"],
+        ))
+        
+        @app.get("/")
+        async def root():
+            return {
+                "message": "PraisonAI A2U Server",
+                "events": "/a2u/events/<stream>",
+                "discovery": "/__praisonai__/discovery",
+            }
+        
+        return app
+    
+    def cmd_jobs(self, args: List[str]) -> int:
+        """Launch the async jobs API server."""
+        spec = {
+            "host": {"default": self.DEFAULT_HOST},
+            "port": {"default": 8005, "type": "int"},
+            "db": {"default": None},
+            "reload": {"flag": True, "default": False},
+        }
+        parsed = self._parse_args(args, spec)
+
+        # Persist jobs and idempotency keys across restarts when --db is given.
+        # start_server() reads PRAISONAI_JOBS_DB_PATH via the jobs store default.
+        if parsed.get("db"):
+            os.environ["PRAISONAI_JOBS_DB_PATH"] = parsed["db"]
+
+        try:
+            self._print_success(f"Starting jobs server on {parsed['host']}:{parsed['port']}")
+            print("  Submit: POST /api/v1/runs")
+            print("  Health: /health")
+
+            from praisonai.jobs import start_server
+
+            start_server(
+                host=parsed["host"],
+                port=parsed["port"],
+                reload=parsed["reload"],
+            )
+
+        except ImportError as e:
+            self._print_error(f"Missing dependency: {e}")
+            print("Install with: pip install praisonai[serve]")
+            return self.EXIT_GENERAL_ERROR
+        except Exception as e:
+            self._print_error(str(e))
+            return self.EXIT_GENERAL_ERROR
+
+        return self.EXIT_SUCCESS
+
+    def cmd_unified(self, args: List[str]) -> int:
+        """Launch unified server with all providers."""
+        spec = {
+            "host": {"default": self.DEFAULT_HOST},
+            "port": {"default": self.DEFAULT_PORT, "type": "int"},
+            "file": {"default": "agents.yaml"},
+            "reload": {"flag": True, "default": False},
+            "api_key": {"default": None},
+        }
+        parsed = self._parse_args(args, spec)
+
+        # Security: the unified server mounts tool-driving routes; refuse to bind
+        # a non-localhost host without an API key, mirroring cmd_agents.
+        parsed["api_key"] = self._resolve_api_key(parsed, "unified")
+
+        try:
+            self._print_success(f"Starting unified server on {parsed['host']}:{parsed['port']}")
+            print(f"  Providers: {', '.join(self._unified_providers(parsed))}")
+            print("  Discovery: /__praisonai__/discovery")
+            
+            # Lazy builder: built once (here when not reloading, or in the reload
+            # worker from reload_spec) instead of building then discarding.
+            self._run_server(
+                None,
+                parsed["host"],
+                parsed["port"],
+                parsed["reload"],
+                reload_spec={"builder": "_create_unified_app", "config": parsed},
+                app_builder=lambda: self._create_unified_app(parsed),
+            )
+            
+        except ImportError as e:
+            self._print_error(f"Missing dependency: {e}")
+            print("Install with: pip install praisonai[serve]")
+            return self.EXIT_GENERAL_ERROR
+        except Exception as e:
+            self._print_error(str(e))
+            return self.EXIT_GENERAL_ERROR
+        
+        return self.EXIT_SUCCESS
+
+    @staticmethod
+    def _unified_providers(config: Dict[str, Any]) -> List[str]:
+        """Providers the unified app actually mounts.
+
+        agents-api and a2a need the agents YAML (--file); recipe and MCP run as
+        their own servers (``serve recipe`` / ``praisonai mcp serve``).
+        """
+        if os.path.exists(config.get("file") or ""):
+            return ["agents-api", "a2a", "a2u"]
+        return ["a2u"]
+
+    def _create_unified_app(self, config: Dict[str, Any]) -> Any:
+        """Create unified FastAPI app with every provider it can mount."""
+        from fastapi import FastAPI, HTTPException, Request
+
+        from praisonai.endpoints.discovery import (
+            create_discovery_document,
+            EndpointInfo,
+            ProviderInfo,
+        )
+        from praisonai.endpoints.server import add_discovery_routes
+        from praisonai.endpoints.a2u_server import create_a2u_routes
+
+        providers = self._unified_providers(config)
+        discovery = create_discovery_document(server_name="praisonai-unified")
+        app = FastAPI(
+            title="PraisonAI Unified Server",
+            description="Unified server with all PraisonAI providers",
+        )
+        add_discovery_routes(app, discovery)
+
+        if "agents-api" in providers:
+            run_query = self._yaml_query_runner(config["file"])
+
+            @app.post("/agents")
+            async def invoke_agents(request: Request):
+                """Invoke the agents YAML workflow with a query."""
+                try:
+                    body = await request.json()
+                except Exception:
+                    raise HTTPException(status_code=400, detail="Invalid request")
+                query = _query_from_body(body)
+                try:
+                    return {"response": await run_query(query)}
+                except Exception:
+                    return _internal_error()
+
+            self._add_a2a_route(app, run_query)
+            discovery.add_provider(ProviderInfo(
+                type="agents-api",
+                name="Agents API",
+                capabilities=["invoke"],
+            ))
+            discovery.add_provider(ProviderInfo(
+                type="a2a",
+                name="A2A Protocol",
+                capabilities=["agent-card", "message-send"],
+            ))
+            discovery.add_endpoint(EndpointInfo(
+                name="agents",
+                description="Agents workflow endpoint",
+                provider_type="agents-api",
+            ))
+            discovery.add_endpoint(EndpointInfo(
+                name="a2a",
+                description="A2A protocol endpoint",
+                provider_type="a2a",
+            ))
+
+        create_a2u_routes(app)
+        discovery.add_provider(ProviderInfo(
+            type="a2u",
+            name="A2U Event Stream",
+            capabilities=["subscribe", "stream"],
+        ))
+        discovery.add_endpoint(EndpointInfo(
+            name="events",
+            description="Agent event stream",
+            provider_type="a2u",
+            streaming=["sse"],
+        ))
+        
+        @app.get("/")
+        async def root():
+            return {
+                "message": "PraisonAI Unified Server",
+                "providers": providers,
+                "discovery": "/__praisonai__/discovery",
+            }
+
+        @app.get("/.well-known/agent.json")
+        async def agent_card():
+            card = {
+                "name": "PraisonAI Unified",
+                "description": "PraisonAI Unified Server",
+                "version": "1.0.0",
+            }
+            if "a2a" in providers:
+                card["url"] = (
+                    f"http://{config.get('host', 'localhost')}:"
+                    f"{config.get('port', self.DEFAULT_PORT)}/a2a"
+                )
+            return card
+
+        _install_api_key_middleware(app, config.get("api_key"))
+        
+        return app
+    
+    def _run_server(
+        self,
+        app: Any,
+        host: str,
+        port: int,
+        reload: bool,
+        reload_spec: Optional[Dict[str, Any]] = None,
+        app_builder: Optional[Any] = None,
+    ) -> None:
+        """Run the server with uvicorn.
+
+        Args:
+            app: Prebuilt FastAPI app for the non-reload path. Ignored when
+                ``app_builder`` is supplied. Note: a FastAPI/Starlette app is
+                itself an ASGI *callable* (``app(scope, receive, send)``), so the
+                builder must be passed via the explicit ``app_builder`` argument —
+                a built app can never be distinguished from a zero-arg builder by
+                ``callable()`` alone.
+            host, port: Bind address.
+            reload: Enable auto-reload.
+            reload_spec: ``{"builder": <ServeHandler method name>, "config": {...}}``
+                describing how to rebuild the app. Required to honour ``reload``:
+                uvicorn needs an import string (not a live instance) to enable
+                reload, so without a spec a reload request is silently dropped.
+            app_builder: Optional zero-arg callable that builds the app on demand.
+                When given, the parent builds the app only on the non-reload path
+                (the reload worker rebuilds it from ``reload_spec`` in its own
+                process), avoiding a redundant build (and double YAML parse).
+        """
+        import json
+        import os
+        import uvicorn
+
+        os.environ["PRAISONAI_CALL_BIND_HOST"] = host
+
+        if reload and reload_spec is not None:
+            os.environ[_SERVE_RELOAD_ENV] = json.dumps(reload_spec)
+            uvicorn.run(
+                "praisonai.cli.features.serve:_serve_app_factory",
+                factory=True,
+                host=host,
+                port=port,
+                reload=True,
+            )
+            return
+
+        # Non-reload path: build the app now if a lazy builder was passed.
+        from praisonaiagents.agent.origin_guard import guard_loopback_requests
+
+        resolved_app = app_builder() if app_builder is not None else app
+        uvicorn.run(guard_loopback_requests(resolved_app, host), host=host, port=port, reload=reload)
+
+
+def handle_serve_command(args: List[str]) -> int:
+    """Entry point for serve command."""
+    handler = ServeHandler()
+    return handler.handle(args)

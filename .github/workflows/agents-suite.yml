@@ -1,0 +1,150 @@
+name: agents-suite
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  PRAISONAI_ALLOW_NETWORK: '0'
+  PRAISONAI_LIVE_TESTS: '0'
+  LITELLM_LOCAL_MODEL_COST_MAP: 'True'
+  HF_HUB_OFFLINE: '1'
+  # Some imports require a key even when the suite runs offline.
+  OPENAI_API_KEY: 'sk-not-a-real-key'
+
+jobs:
+  collect:
+    name: every praisonai-agents test file imports
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          pip install -e src/praisonai-agents
+          pip install pytest pytest-asyncio pytest-timeout
+      - name: Collect the whole suite
+        working-directory: src/praisonai-agents
+        run: |
+          set -euo pipefail
+          # No pipe here: piping pytest into tail discards its exit code, which
+          # is how a gate silently stops gating.
+          python -m pytest tests/ --collect-only -q --disable-warnings
+
+  unit:
+    name: praisonai-agents unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          pip install pytest pytest-asyncio pytest-timeout pytest-rerunfailures aiofiles psutil
+      - uses: ./.github/actions/install-monorepo-packages
+        with:
+          agents-extras: ".[llm,knowledge]"
+      - name: Run the unit suite
+        working-directory: src/praisonai-agents
+        run: |
+          set -euo pipefail
+          python -m pytest tests/unit/ -q -p no:randomly --timeout=120 \
+            --disable-warnings -m "not perf"
+          # Wall-clock timing tests (marker ``perf``) run on their own, serially,
+          # with one retry: a single descheduled sample is noise, two in a row
+          # is a real slowdown.
+          python -m pytest tests/unit/ -q -p no:randomly --timeout=120 \
+            --disable-warnings -m perf --reruns 1
+
+      - name: Run isolated placement lifecycle tests
+        working-directory: src/praisonai-agents
+        run: |
+          python -m pytest \
+            tests/unit/test_placement.py::test_a_dropped_agent_releases_its_sandbox \
+            tests/unit/test_placement.py::test_a_team_run_provisions_exactly_one_sandbox \
+            tests/unit/test_placement.py::test_an_async_team_run_provisions_its_sandbox \
+            tests/unit/test_placement.py::test_a_batch_shares_one_sandbox_across_every_row \
+            -m "not slow and not network and not local_service and not provider_anthropic and not provider_google and not provider_ollama and not provider_grok_xai and not provider_groq and not provider_cohere" \
+            -q --tb=line --disable-warnings --timeout=60
+
+      - name: Run isolated thread safety tests
+        working-directory: src/praisonai-agents
+        run: |
+          python -m pytest \
+            tests/unit/test_thread_safety.py::TestLiteAgentThreadSafety \
+            tests/unit/test_thread_safety.py::TestAgentThreadSafety \
+            -m "not slow and not network and not local_service and not provider_anthropic and not provider_google and not provider_ollama and not provider_grok_xai and not provider_groq and not provider_cohere" \
+            -q --tb=line --disable-warnings --timeout=60
+      - name: Run isolated approval registration test
+        working-directory: src/praisonai-agents
+        run: |
+          python -m pytest tests/unit/test_security_audit_fixes.py::test_ast_grep_rewrite_requires_approval \
+            -m "not slow and not network and not local_service and not provider_anthropic and not provider_google and not provider_ollama and not provider_grok_xai and not provider_groq and not provider_cohere" \
+            -q --tb=line --disable-warnings --timeout=60
+      - name: Run isolated path reload tests
+        working-directory: src/praisonai-agents
+        run: |
+          python -m pytest \
+            tests/unit/test_paths_wiring.py::TestPolicyConfigWiring::test_default_rules_dir_matches_paths \
+            tests/unit/test_paths_wiring.py::TestSchedulerStoreWiring::test_default_dir_matches_paths \
+            -m "not slow and not network and not local_service and not provider_anthropic and not provider_google and not provider_ollama and not provider_grok_xai and not provider_groq and not provider_cohere" \
+            -q --tb=line --disable-warnings --timeout=60
+      - name: Run isolated timeout-worker tests
+        working-directory: src/praisonai-agents
+        run: |
+          python -m pytest \
+            tests/unit/test_async_bridge_invariants.py::test_tool_timeout_uses_daemon_worker_and_does_not_leak \
+            tests/unit/test_async_bridge_invariants.py::test_many_concurrent_healthy_timed_calls_are_not_refused \
+            tests/unit/test_async_bridge_invariants.py::test_saturated_orphan_pool_reports_capacity_not_timeout \
+            -m "not slow and not network and not local_service and not provider_anthropic and not provider_google and not provider_ollama and not provider_grok_xai and not provider_groq and not provider_cohere" \
+            -q --tb=line --disable-warnings --timeout=60
+      - name: Run isolated lazy import tests
+        working-directory: src/praisonai-agents
+        run: |
+          python -m pytest \
+            tests/unit/test_lazy_imports.py::TestLazyImports::test_autonomy_not_loaded_on_agent_import \
+            tests/unit/test_lazy_imports.py::TestLazyImports::test_autonomy_config_still_importable_from_feature_configs \
+            tests/unit/test_lazy_imports.py::TestLazyImports::test_autonomy_config_lazy_import_matches_tool_search_pattern \
+            tests/unit/test_lazy_imports.py::TestLazyImports::test_litellm_not_loaded_on_import \
+            tests/unit/test_lazy_imports.py::TestLazyImports::test_requests_not_loaded_on_import \
+            tests/unit/test_lazy_imports.py::TestLazyImports::test_agent_available_via_getattr \
+            tests/unit/test_lazy_imports.py::TestLazyImports::test_session_available_via_getattr \
+            tests/unit/test_lazy_imports.py::TestLazyImports::test_knowledge_available_via_getattr \
+            tests/unit/test_lazy_imports.py::TestLazyImports::test_memory_available_via_getattr \
+            tests/unit/test_lazy_imports.py::TestLazyImports::test_tools_loaded_eagerly \
+            tests/unit/test_lazy_imports.py::TestLitePackage::test_lite_agent_no_litellm \
+            tests/unit/test_lazy_imports.py::TestLitePackage::test_lite_agent_with_custom_llm \
+            tests/unit/test_lazy_imports.py::TestLazyImports::test_all_exports_accessible \
+            -m "not slow and not network and not local_service and not provider_anthropic and not provider_google and not provider_ollama and not provider_grok_xai and not provider_groq and not provider_cohere" \
+            -q --tb=line --disable-warnings --timeout=60
+
+      - name: Run isolated callback failure tests
+        working-directory: src/praisonai-agents
+        run: |
+          python -m pytest \
+            tests/unit/test_robustness_issue_5870.py::test_raising_sync_callback_does_not_propagate \
+            tests/unit/test_robustness_issue_5870.py::test_raising_callbacks_do_not_propagate_async \
+            -m "not slow and not network and not local_service and not provider_anthropic and not provider_google and not provider_ollama and not provider_grok_xai and not provider_groq and not provider_cohere" \
+            -q --tb=line --disable-warnings --timeout=60
+
+      - name: Run isolated telemetry configuration tests
+        working-directory: src/praisonai-agents
+        run: |
+          python -m pytest tests/unit/test_lazy_imports.py::TestTelemetryConfig \
+            -m "not slow and not network and not local_service and not provider_anthropic and not provider_google and not provider_ollama and not provider_grok_xai and not provider_groq and not provider_cohere" \
+            -q --tb=line --disable-warnings --timeout=60

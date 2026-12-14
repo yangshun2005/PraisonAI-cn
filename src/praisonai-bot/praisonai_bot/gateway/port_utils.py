@@ -1,0 +1,406 @@
+"""
+Port checking and PID lock utilities for gateway collision prevention.
+
+Provides utilities to check if ports are in use and manage single-instance locks.
+"""
+
+from __future__ import annotations
+
+import os
+import socket
+import sys
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Optional, Tuple
+
+
+def is_port_in_use(host: str = "127.0.0.1", port: int = 8765) -> bool:
+    """Check if a port is already in use.
+    
+    Args:
+        host: Host to check (default: 127.0.0.1)
+        port: Port to check (default: 8765)
+        
+    Returns:
+        True if port is in use, False otherwise
+    """
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        return sock.connect_ex((host, port)) == 0
+
+
+def check_port_available(host: str, port: int) -> Tuple[bool, Optional[int]]:
+    """Check if a port is available and attempt to find the process using it.
+    
+    Args:
+        host: Host to check
+        port: Port to check
+        
+    Returns:
+        Tuple of (is_available, pid_using_port)
+    """
+    if not is_port_in_use(host, port):
+        return True, None
+    
+    # Try to find the process using the port. Wrapped in a broad except so a
+    # diagnostic can never break startup: on psutil 7 'connections' was removed
+    # from the valid process_iter attrs and raises ValueError, so the callers'
+    # actionable collision message would otherwise be unreachable.
+    try:
+        import psutil
+        for proc in psutil.process_iter(['pid', 'name']):
+            try:
+                # psutil >=6 renamed Process.connections() to net_connections();
+                # fall back to the old name on older releases.
+                get_conns = getattr(proc, 'net_connections', None) or proc.connections
+                connections = get_conns(kind='inet')
+                for conn in connections:
+                    if (hasattr(conn, 'laddr') and conn.laddr and
+                        conn.laddr.port == port and
+                        conn.laddr.ip in ('0.0.0.0', '127.0.0.1', host)):
+                        return False, proc.info['pid']
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                continue
+    except Exception:
+        # psutil missing or an unexpected failure: fall through and let the
+        # caller render its generic collision guidance rather than crashing.
+        pass
+    
+    return False, None
+
+
+def _process_create_time(pid: int) -> Optional[float]:
+    """Return a process start-time fingerprint, or None if unavailable.
+
+    PIDs are recycled. Without a start-time fingerprint, a recycled PID is
+    indistinguishable from the original and ``stop`` would signal whatever
+    process inherited the number.
+    """
+    try:
+        import psutil
+        return psutil.Process(pid).create_time()
+    except Exception:
+        # psutil missing, process already exited, or access denied: fall back
+        # to a PID-only lock rather than crashing.
+        return None
+
+
+def _is_process_running_windows(pid: int) -> bool:
+    if pid > 0xFFFFFFFF:
+        return False
+
+    import ctypes
+
+    SYNCHRONIZE = 0x100000
+    ERROR_INVALID_PARAMETER = 87
+    WAIT_OBJECT_0 = 0
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = (ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32)
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    kernel32.WaitForSingleObject.argtypes = (ctypes.c_void_p, ctypes.c_uint32)
+    kernel32.WaitForSingleObject.restype = ctypes.c_uint32
+    kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
+    kernel32.CloseHandle.restype = ctypes.c_int
+
+    handle = kernel32.OpenProcess(SYNCHRONIZE, False, pid)
+    if not handle:
+        return ctypes.get_last_error() != ERROR_INVALID_PARAMETER
+    try:
+        # Keep the lock unless the handle confirms exit. An exit code of 259
+        # alone cannot distinguish a live process from one that exited with it.
+        return kernel32.WaitForSingleObject(handle, 0) != WAIT_OBJECT_0
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def is_process_running(pid: Optional[int]) -> bool:
+    """Probe a PID without sending a signal, including on Windows."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    if sys.platform == "win32":
+        return _is_process_running_windows(pid)
+    try:
+        # Send signal 0 on POSIX to check if process exists.
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        # The process exists and belongs to another user. "I may not signal
+        # it" is not "it is not running" — treating it as dead deletes a live
+        # gateway's lock and admits a second poller for the same bot token.
+        return True
+    except (OSError, OverflowError, SystemError, ValueError):
+        return False
+
+
+class GatewayPIDLock:
+    """Manages PID lock file for single-instance gateway enforcement."""
+    
+    def __init__(self, lock_dir: Optional[Path] = None, host: str = "127.0.0.1", port: int = 8765,
+                 lock_name: Optional[str] = None):
+        """Initialize PID lock manager.
+        
+        Args:
+            lock_dir: Directory for lock file (default: ~/.praisonai/)
+            host: Gateway host
+            port: Gateway port
+            lock_name: Override the lock file name (used by the state lock)
+        """
+        self.lock_dir = lock_dir or Path.home() / ".praisonai"
+        # Make lock file specific to host and port to allow multiple instances
+        safe_host = host.replace(":", "_").replace(".", "_")
+        self.lock_file = self.lock_dir / (lock_name or f"gateway-{safe_host}-{port}.pid")
+        self.lock_dir.mkdir(parents=True, exist_ok=True)
+    
+    def acquire_lock(self, host: str, port: int) -> bool:
+        """Acquire the PID lock for the gateway.
+        
+        Args:
+            host: Gateway host
+            port: Gateway port
+            
+        Returns:
+            True if lock acquired successfully, False if conflict
+        """
+        # Serialise check-then-claim across processes so two simultaneous
+        # starts can never both observe "no live holder" and both win.
+        with self._claim_guard():
+            return self._acquire_locked(host, port)
+
+    @contextmanager
+    def _claim_guard(self):
+        """Hold an OS advisory lock on a sidecar file for the claim (POSIX)."""
+        try:
+            import fcntl
+        except ImportError:  # Windows: exclusive link() below still applies
+            yield
+            return
+        guard = open(self.lock_file.with_name(self.lock_file.name + ".guard"), "a")
+        try:
+            fcntl.flock(guard, fcntl.LOCK_EX)
+            yield
+        finally:
+            guard.close()  # closing drops the flock
+
+    def _acquire_locked(self, host: str, port: int) -> bool:
+        current_pid = os.getpid()
+        
+        # Check if lock file exists
+        if self.lock_file.exists():
+            try:
+                lock_content = self.lock_file.read_text().strip()
+                if lock_content:
+                    lines = lock_content.split('\n')
+                    if lines:
+                        existing_pid = int(lines[0])
+                        if existing_pid == current_pid:
+                            # Re-acquire by the same process (in-process restart).
+                            return True
+                        existing_create_time = None
+                        if len(lines) >= 5 and lines[4]:
+                            try:
+                                existing_create_time = float(lines[4])
+                            except ValueError:
+                                existing_create_time = None
+                        
+                        # A recycled PID must not be mistaken for the original
+                        # holder: if the fingerprint no longer matches, the
+                        # original process is gone even though the number is live.
+                        if (self._is_process_running(existing_pid)
+                                and self._create_time_matches(existing_pid, existing_create_time)):
+                            return False  # Lock held by active process
+                        
+                        # Process dead or recycled PID, remove stale lock
+                        self._remove_stale_lock()
+            except (ValueError, OSError):
+                # Corrupted lock file, remove it
+                self._remove_stale_lock()
+        
+        # Write new lock atomically to avoid race condition. The create-time
+        # fingerprint lets a later stop/status distinguish us from a recycled PID.
+        create_time = _process_create_time(current_pid)
+        create_time_line = "" if create_time is None else repr(create_time)
+        lock_content = f"{current_pid}\n{host}\n{port}\n{int(time.time())}\n{create_time_line}\n"
+        # Exclusive claim: write a private temp file, then hard-link it into
+        # place. ``link`` fails if the lock already exists, so a racing claimant
+        # can never overwrite a live holder (unlike rename/replace).
+        temp_lock_file = self.lock_file.with_name(f"{self.lock_file.name}.{current_pid}.tmp")
+        try:
+            temp_lock_file.write_text(lock_content)
+            try:
+                os.link(temp_lock_file, self.lock_file)
+            except FileExistsError:
+                return False
+            except OSError:
+                # Filesystem without hard links: fall back to O_EXCL create.
+                fd = os.open(self.lock_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+                with os.fdopen(fd, "w") as f:
+                    f.write(lock_content)
+            return True
+        except OSError:
+            return False
+        finally:
+            try:
+                temp_lock_file.unlink()
+            except OSError:
+                pass
+    
+    def release_lock(self) -> None:
+        """Release the PID lock."""
+        try:
+            if self.lock_file.exists():
+                self.lock_file.unlink()
+        except OSError:
+            pass
+    
+    def get_lock_info(self) -> Optional[dict]:
+        """Get information about the current lock.
+        
+        Returns:
+            Dict with lock info or None if no valid lock
+        """
+        if not self.lock_file.exists():
+            return None
+        
+        try:
+            lock_content = self.lock_file.read_text().strip()
+            if not lock_content:
+                return None
+            
+            lines = lock_content.split('\n')
+            if len(lines) < 4:
+                return None
+            
+            pid = int(lines[0])
+            host = lines[1]
+            port = int(lines[2])
+            timestamp = int(lines[3])
+            create_time = None
+            if len(lines) >= 5 and lines[4]:
+                try:
+                    create_time = float(lines[4])
+                except ValueError:
+                    create_time = None
+            
+            return {
+                'pid': pid,
+                'host': host,
+                'port': port,
+                'timestamp': timestamp,
+                'create_time': create_time,
+                # Alive AND still the process we recorded: a recycled PID is not
+                # the original gateway even though the number is running.
+                'is_running': (self._is_process_running(pid)
+                               and self._create_time_matches(pid, create_time)),
+            }
+        except (ValueError, OSError):
+            return None
+    
+    def _create_time_matches(self, pid: int, expected_create_time: Optional[float]) -> bool:
+        """Return True if pid's start time matches the recorded fingerprint.
+
+        A missing fingerprint (older lock or psutil unavailable) is treated as a
+        match so behaviour degrades to the previous PID-only check rather than
+        wrongly reclaiming a live lock.
+        """
+        if expected_create_time is None:
+            return True
+        actual = _process_create_time(pid)
+        if actual is None:
+            return True
+        return abs(actual - expected_create_time) < 1e-3
+    
+    def _lock_is_ours(self) -> bool:
+        """Return True if the current lock file identifies a live process.
+
+        Used before a stop/refuse decision so a recycled PID is never mistaken
+        for the original gateway.
+        """
+        info = self.get_lock_info()
+        return bool(info and info.get('is_running'))
+    
+    def _is_process_running(self, pid: int) -> bool:
+        """Check if a process with given PID is running."""
+        return is_process_running(pid)
+    
+    def _remove_stale_lock(self) -> None:
+        """Remove stale lock file."""
+        try:
+            if self.lock_file.exists():
+                self.lock_file.unlink()
+        except OSError:
+            pass
+
+
+def resolve_state_dir() -> Path:
+    """Return the gateway's shared mutable state root (``~/.praisonai``).
+
+    The durable outbox, DLQ, pairing and hook stores are hard-wired under
+    ``~/.praisonai`` (they do not honour ``PRAISONAI_HOME``), so the home root -
+    not the TCP port or ``PRAISONAI_HOME`` - is what identifies a gateway.
+    """
+    return Path.home() / ".praisonai"
+
+
+def state_lock(state_dir: Optional[Path] = None, host: str = "127.0.0.1",
+               port: int = 8765) -> GatewayPIDLock:
+    """Single-instance lock keyed on the shared state directory, regardless of port.
+
+    Two gateways sharing one state root would poll the same bot tokens and write
+    the same SQLite stores concurrently (split-brain), so only one may own it.
+    """
+    return GatewayPIDLock(lock_dir=state_dir or resolve_state_dir(), host=host,
+                          port=port, lock_name="gateway.state.pid")
+
+
+def format_state_collision_error(state_dir: Path, lock_info: Optional[dict] = None) -> str:
+    """Error shown when another live gateway already owns the shared state."""
+    holder = ""
+    if lock_info:
+        holder = f" (PID {lock_info['pid']} on {lock_info['host']}:{lock_info['port']})"
+    return "\n".join([
+        f"Error: another gateway already owns the state at {state_dir}{holder}.",
+        "",
+        "  Two gateways sharing state poll the same bot tokens and write the same",
+        "  queues, causing 409 Conflict errors and duplicate delivery.",
+        "  Stop it:  praisonai gateway stop",
+        "  Or run an isolated gateway with its own state and bot tokens:",
+        "    HOME=/srv/gateway-b praisonai gateway start",
+    ])
+
+
+def format_collision_error(host: str, port: int, lock_info: Optional[dict] = None) -> str:
+    """Format a user-friendly error message for port collisions.
+    
+    Args:
+        host: Gateway host
+        port: Gateway port
+        lock_info: Optional lock information
+        
+    Returns:
+        Formatted error message with actionable guidance
+    """
+    port_desc = f"{host}:{port}" if host != "127.0.0.1" else f"port {port}"
+    
+    lines = [
+        f"Error: Gateway {port_desc} is already in use.",
+        ""
+    ]
+    
+    if lock_info and lock_info.get('is_running'):
+        pid = lock_info['pid']
+        lines.extend([
+            f"  Another gateway may be running (PID {pid}).",
+            "  Stop it:  praisonai gateway stop",
+            "",
+            "  Only ONE gateway process may poll each bot token. To run a second,",
+            "  isolated gateway give it its own state, bot tokens and port:",
+            f"    HOME=/srv/gateway-b GATEWAY_PORT={port + 1} praisonai gateway start",
+        ])
+    else:
+        lines.extend([
+            "  Another process may be using this port.",
+            f"  Use a different port:  praisonai gateway start --port {port + 1}",
+            f"  Or set environment variable:  GATEWAY_PORT={port + 1}",
+        ])
+    
+    return "\n".join(lines)

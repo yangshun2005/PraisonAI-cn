@@ -1,0 +1,185 @@
+# Browser checks run in mobile-web.yml.
+name: mobile
+
+on:
+  push:
+    branches: [main]
+    paths: &watched
+      - 'src/praisonai-mobile/**'
+      - '.github/workflows/mobile.yml'
+      # Check the Mobile contract when the upstream TypeScript Agent changes.
+      - 'src/praisonai-ts/src/**'
+      # And the pieces of praisonai-ts that decide what `praisonai/mobile`
+      # RESOLVES to through the file: link -- the esm shim shapes dist/esm.
+      - 'src/praisonai-ts/scripts/**'
+      - 'src/praisonai-ts/package.json'
+      - 'src/praisonai-ts/package-lock.json'
+      - 'src/praisonai-ts/tsconfig*.json'
+  pull_request:
+    paths: *watched
+
+concurrency:
+  group: mobile-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: src/praisonai-mobile
+
+jobs:
+  check:
+    name: check (node ${{ matrix.node }})
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        # 22.18 is the floor declared in package.json -- tested because a
+        # declared floor nobody runs is a guess. 24 is the forward check:
+        # native type-stripping is the feature this package depends on most,
+        # and it is exactly the kind of thing a major bump changes.
+        node: ['22.18', '24']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+          cache-dependency-path: |
+            src/praisonai-ts/package-lock.json
+            src/praisonai-mobile/package-lock.json
+      # Install the file: dependency first. npm runs its prepare build.
+      - name: Install praisonai-ts
+        working-directory: src/praisonai-ts
+        run: npm ci --no-audit --no-fund --legacy-peer-deps
+      - run: npm ci
+      - name: Does the real Agent still satisfy PraisonAgent?
+        if: matrix.node == '22.18'
+        run: npm run check:upstream
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Layer boundaries
+        run: npm run boundaries
+      - name: Unit tests and bundle gate fixtures
+        run: npm run test:unit
+
+  shell:
+    name: rust shell (${{ matrix.os }})
+    # The Rust crate had 14 tests and no job running them -- the same failure
+    # this workflow's header says it was created to prevent, one language over.
+    #
+    # Both platforms, because the crate is cfg-heavy: the back-gesture fallback
+    # is #[cfg(target_os = "android")] / ios / not(mobile), and a cfg mistake
+    # compiles perfectly on whichever host you happened to try.
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-15]
+    defaults:
+      run:
+        working-directory: src/praisonai-mobile/src-tauri
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.18'
+          cache: npm
+          cache-dependency-path: |
+            src/praisonai-ts/package-lock.json
+            src/praisonai-mobile/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src/praisonai-mobile/src-tauri
+      - name: Install the Linux build dependencies
+        if: runner.os == 'Linux'
+        working-directory: .
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev librsvg2-dev libxdo-dev libssl-dev patchelf
+      # generate_context! expands frontendDist (../dist) at COMPILE time, and
+      # dist/ is gitignored -- absent on a fresh checkout. Without this the
+      # crate cannot compile and neither test nor clippy below ever runs.
+      # `praisonai` is a `file:` link to ../praisonai-ts (see praisonai-mobile's
+      # package.json for why), so its dist/ must exist before this package can
+      # resolve `praisonai/mobile`. The npm prepare hook creates dist/.
+      - name: Install praisonai-ts
+        working-directory: src/praisonai-ts
+        run: npm ci --no-audit --no-fund --legacy-peer-deps
+      - name: Build the webview (creates ../dist for generate_context!)
+        working-directory: src/praisonai-mobile
+        run: |
+          npm ci
+          npm run build
+      # The pure-logic tests: back-gesture arbitration, the lifecycle mapping,
+      # and the event-name contract. None of them needs a phone.
+      - name: Test
+        run: cargo test
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+  # ------------------------------------------------------------------
+  # The mobile targets, which nothing compiled.
+  #
+  # `src/lib.rs` is `#[cfg_attr(mobile, tauri::mobile_entry_point)]`, and
+  # `tauri_build::build()` emits `cargo:rustc-cfg=mobile` only for android and
+  # ios targets. Both legs of `rust shell` above are HOST targets, so that
+  # attribute -- the one that generates the Android JNI symbol and the iOS
+  # start_app symbol -- expanded exactly zero times in CI, and neither did the
+  # `#[cfg(target_os = "android")]` / `ios` arms of `commands.rs`. The job
+  # above says it covers cfg mistakes; it covers the ones in `shell/`, not
+  # these.
+  #
+  # `cargo check`, not `build`: it type-checks and macro-expands under the
+  # mobile cfg, which is the thing that was never done, and needs no NDK and no
+  # Xcode project. Verified at 18s for the android target.
+  # ------------------------------------------------------------------
+  cross-check:
+    name: cross-check (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-linux-android
+            os: ubuntu-22.04
+          - target: aarch64-apple-ios
+            os: macos-15
+    defaults:
+      run:
+        working-directory: src/praisonai-mobile/src-tauri
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.18'
+          cache: npm
+          cache-dependency-path: |
+            src/praisonai-ts/package-lock.json
+            src/praisonai-mobile/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src/praisonai-mobile/src-tauri
+          key: ${{ matrix.target }}
+      # generate_context! expands frontendDist at COMPILE time and dist/ is
+      # gitignored, so the crate cannot be checked without this -- the same
+      # reason the job above needs it.
+      # `praisonai` is a `file:` link to ../praisonai-ts (see praisonai-mobile's
+      # package.json for why), so its dist/ must exist before this package can
+      # resolve `praisonai/mobile`. The npm prepare hook creates dist/.
+      - name: Install praisonai-ts
+        working-directory: src/praisonai-ts
+        run: npm ci --no-audit --no-fund --legacy-peer-deps
+      - name: Build the webview (creates ../dist for generate_context!)
+        working-directory: src/praisonai-mobile
+        run: |
+          npm ci
+          npm run build
+      - name: Does the crate still expand and type-check for a phone?
+        run: cargo check --lib --target ${{ matrix.target }}
